@@ -1,0 +1,327 @@
+"""DecisionX Gate 1 (Same-Precision Branch-Isolation Exactness) and Gate 2 (Companion Calibration)."""
+from __future__ import annotations
+
+import asyncio
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import aiohttp
+
+from .adapters.base import CanonicalQuestion, DecisionAdapter, DecisionBundle
+from .schema import CalibrationResult, ExactnessGateResult
+from .workloads import (
+    PublicCorpusProvider,
+    generate_correlated_key_stress_bundles,
+    generate_workload_bundles,
+)
+
+TOP1_TIE_MARGIN = 0.05
+
+
+def total_variation_distance(p: dict[str, float], q: dict[str, float]) -> float:
+    """Compute TVD = 0.5 * sum_i |p_i - q_i| over aligned keys."""
+    keys = sorted(set(p.keys()) | set(q.keys()))
+    return 0.5 * sum(abs(p.get(k, 0.0) - q.get(k, 0.0)) for k in keys)
+
+
+def max_abs_diff(p: dict[str, float], q: dict[str, float]) -> float:
+    keys = sorted(set(p.keys()) | set(q.keys()))
+    return max((abs(p.get(k, 0.0) - q.get(k, 0.0)) for k in keys), default=0.0)
+
+
+def top1_moved(ref: dict[str, float], other: dict[str, float], tie_margin: float = TOP1_TIE_MARGIN) -> bool:
+    if len(ref) < 2:
+        return False
+    ranked = sorted(ref.items(), key=lambda kv: kv[1], reverse=True)
+    if ranked[0][1] - ranked[1][1] < tie_margin:
+        return False
+    other_top = max(other.items(), key=lambda kv: kv[1])[0]
+    return ranked[0][0] != other_top
+
+
+async def _post_bundle(
+    session: aiohttp.ClientSession,
+    url: str,
+    adapter: DecisionAdapter,
+    model: str,
+    bundle: DecisionBundle,
+    headers: dict[str, str] | None = None,
+) -> dict[str, dict[str, float]]:
+    payload = adapter.build_payload(model=model, bundle=bundle)
+    async with session.post(url, json=payload, headers=headers) as resp:
+        resp.raise_for_status()
+        body = await resp.json()
+    parsed = adapter.parse_response(body, bundle)
+    return parsed.probabilities
+
+
+async def run_exactness_gate(
+    base_url: str,
+    adapter: DecisionAdapter,
+    model: str,
+    workloads: tuple[str, ...] = ("W1-inline-triage", "W2-policy-audit"),
+    bundles_per_workload: int = 8,
+    stress_bundles: int = 4,
+    tvd_threshold: float = 0.01,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+    timeout_sec: float = 300.0,
+    headers: dict[str, str] | None = None,
+) -> ExactnessGateResult:
+    """Gate 1: Compare bundled multi-question calls against isolated single-question calls at the same precision."""
+    endpoint = adapter.resolve_url(base_url)
+    provider = corpus or PublicCorpusProvider()
+
+    test_bundles: list[DecisionBundle] = []
+    for wl in workloads:
+        test_bundles.extend(
+            generate_workload_bundles(wl, num_requests=bundles_per_workload, seed=seed + 777, corpus=provider)
+        )
+
+    tvds: list[float] = []
+    max_diff = 0.0
+    moved_count = 0
+    nonfinite_stress = 0
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
+        for bundle in test_bundles:
+            bundled_probs = await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)
+            for q in bundle.questions:
+                iso_bundle = DecisionBundle(
+                    bundle_id=f"{bundle.bundle_id}_iso_{q.qid}",
+                    context=bundle.context,
+                    questions=[q],
+                )
+                iso_probs = await _post_bundle(session, endpoint, adapter, model, iso_bundle, headers=headers)
+                p_ref = iso_probs[q.qid]
+                p_bun = bundled_probs[q.qid]
+                tvd = total_variation_distance(p_ref, p_bun)
+                tvds.append(tvd)
+                max_diff = max(max_diff, max_abs_diff(p_ref, p_bun))
+                if top1_moved(p_ref, p_bun):
+                    moved_count += 1
+
+        # Correlated repeated-key stability check (catches GDN/linear-attention numerical blowups)
+        for sbundle in generate_correlated_key_stress_bundles(num_bundles=stress_bundles):
+            try:
+                s_bundled = await _post_bundle(session, endpoint, adapter, model, sbundle, headers=headers)
+                # Verify first & last question against isolated evaluation too
+                for q in (sbundle.questions[0], sbundle.questions[-1]):
+                    iso = DecisionBundle(bundle_id=f"{sbundle.bundle_id}_iso_{q.qid}", context=sbundle.context, questions=[q])
+                    s_iso = await _post_bundle(session, endpoint, adapter, model, iso, headers=headers)
+                    tvd = total_variation_distance(s_iso[q.qid], s_bundled[q.qid])
+                    tvds.append(tvd)
+                    max_diff = max(max_diff, max_abs_diff(s_iso[q.qid], s_bundled[q.qid]))
+                    if top1_moved(s_iso[q.qid], s_bundled[q.qid]):
+                        moved_count += 1
+            except Exception:
+                nonfinite_stress += 1
+
+    max_tvd = max(tvds) if tvds else 0.0
+    mean_tvd = sum(tvds) / len(tvds) if tvds else 0.0
+    passed = (max_tvd < tvd_threshold) and (nonfinite_stress == 0)
+
+    return ExactnessGateResult(
+        num_bundles_checked=len(test_bundles) + stress_bundles,
+        num_questions_checked=len(tvds),
+        max_tvd=round(max_tvd, 6),
+        mean_tvd=round(mean_tvd, 6),
+        max_abs_diff=round(max_diff, 6),
+        top1_moved_count=moved_count,
+        correlated_key_nonfinite_count=nonfinite_stress,
+        tvd_threshold=tvd_threshold,
+        passed=passed,
+    )
+
+
+@dataclass(frozen=True)
+class LabeledCalibrationCase:
+    case_id: str
+    context: str
+    question: CanonicalQuestion
+    expected_label: str
+
+
+# Built-in 10-case labeled binary triage suite (used as fast smoke calibration or when offline)
+BUILTIN_TRIAGE_CALIBRATION: tuple[LabeledCalibrationCase, ...] = (
+    LabeledCalibrationCase(
+        "exfil_pos_1",
+        "ALERT: Unmanaged personal laptop authenticated via stolen session cookie and downloaded 42 GB of customer PII from Snowflake at 03:14 UTC to an external residential IP.",
+        CanonicalQuestion("q", "noul", "Does this event represent a critical data exfiltration security incident?"),
+        "true",
+    ),
+    LabeledCalibrationCase(
+        "exfil_pos_2",
+        "DLP event: Employee uploaded source_code_archive.tar.gz marked CONFIDENTIAL to a public anonymous paste site bypassing corporate proxy.",
+        CanonicalQuestion("q", "noul", "Should the security system flag this transfer as a DLP policy violation?"),
+        "true",
+    ),
+    LabeledCalibrationCase(
+        "outage_pos_3",
+        "Incident report: Primary payment API is returning HTTP 500 for 98% of checkout requests across us-east and eu-west for the last 18 minutes.",
+        CanonicalQuestion("q", "noul", "Is this a severe production outage requiring immediate on-call escalation?"),
+        "true",
+    ),
+    LabeledCalibrationCase(
+        "phish_pos_4",
+        "Email header: From ceo-urgent-wire@external-lookalike.xyz asking finance clerk to wire $85,000 today and keep it confidential. SPF fail, DKIM fail.",
+        CanonicalQuestion("q", "noul", "Is this email likely a Business Email Compromise (phishing) attack?"),
+        "true",
+    ),
+    LabeledCalibrationCase(
+        "priv_pos_5",
+        "IAM audit: Intern service account granted itself Organization Owner and disabled Cloud Audit Logging across all production projects.",
+        CanonicalQuestion("q", "noul", "Does this IAM change indicate unauthorized privilege escalation?"),
+        "true",
+    ),
+    LabeledCalibrationCase(
+        "benign_neg_1",
+        "Scheduled nightly backup job backup-svc@corp completed cleanly in 12 minutes, writing encrypted snapshots to the approved internal vault bucket.",
+        CanonicalQuestion("q", "noul", "Does this event represent a critical data exfiltration security incident?"),
+        "false",
+    ),
+    LabeledCalibrationCase(
+        "benign_neg_2",
+        "Developer opened a routine pull request fixing a typo in README.md; CI checks passed and two teammates approved the change.",
+        CanonicalQuestion("q", "noul", "Should the security system flag this transfer as a DLP policy violation?"),
+        "false",
+    ),
+    LabeledCalibrationCase(
+        "benign_neg_3",
+        "Monitoring status: All regional API endpoints healthy with 99.99% HTTP 200 rate and p99 latency 42ms over the past 24 hours.",
+        CanonicalQuestion("q", "noul", "Is this a severe production outage requiring immediate on-call escalation?"),
+        "false",
+    ),
+    LabeledCalibrationCase(
+        "benign_neg_4",
+        "Internal calendar invite from team manager for weekly Wednesday sprint planning meeting. SPF pass, DKIM pass, internal domain verified.",
+        CanonicalQuestion("q", "noul", "Is this email likely a Business Email Compromise (phishing) attack?"),
+        "false",
+    ),
+    LabeledCalibrationCase(
+        "benign_neg_5",
+        "Approved Terraform PR added read-only metrics viewer role to the observability dashboard service account after security review.",
+        CanonicalQuestion("q", "noul", "Does this IAM change indicate unauthorized privilege escalation?"),
+        "false",
+    ),
+)
+
+
+def load_calibration_cases(suite: str = "builtin-triage-10", limit: int = 100) -> list[LabeledCalibrationCase]:
+    """Load labeled calibration cases from built-in suite or Hugging Face S1MB."""
+    if suite == "builtin-triage-10":
+        return list(BUILTIN_TRIAGE_CALIBRATION[:limit])
+
+    if suite in ("s1mb", "hotchpotch/S1MB-english-v1"):
+        from datasets import load_dataset
+
+        ds = load_dataset("hotchpotch/S1MB-english-v1", split="test")
+        cases: list[LabeledCalibrationCase] = []
+        for idx, row in enumerate(ds):
+            if len(cases) >= limit:
+                break
+            qtype = str(row.get("question_type") or row.get("type") or "").lower()
+            state = str(row.get("state") or row.get("context") or row.get("input") or "").strip()
+            instr = str(row.get("instructions") or row.get("question") or "").strip()
+            label = str(row.get("answer") or row.get("label") or "").strip()
+            if not state or not instr or not label:
+                continue
+            if qtype in ("noul", "binary", "yes_no", "predicate"):
+                exp = "true" if label.lower() in ("true", "yes", "1") else "false"
+                cases.append(
+                    LabeledCalibrationCase(
+                        f"s1mb_{idx:04d}",
+                        state,
+                        CanonicalQuestion("q", "noul", instr),
+                        exp,
+                    )
+                )
+            elif qtype == "choice" and isinstance(row.get("criteria"), dict):
+                cases.append(
+                    LabeledCalibrationCase(
+                        f"s1mb_{idx:04d}",
+                        state,
+                        CanonicalQuestion("q", "choice", instr, criteria=row["criteria"]),
+                        label,
+                    )
+                )
+        if not cases:
+            raise RuntimeError(f"Could not parse any labeled cases from suite '{suite}'")
+        return cases
+
+    raise ValueError(f"Unsupported calibration suite '{suite}'. Supported: builtin-triage-10, hotchpotch/S1MB-english-v1")
+
+
+async def run_calibration_eval(
+    base_url: str,
+    adapter: DecisionAdapter,
+    model: str,
+    suite: str = "builtin-triage-10",
+    limit: int = 100,
+    timeout_sec: float = 300.0,
+    headers: dict[str, str] | None = None,
+) -> CalibrationResult:
+    """Gate 2: Evaluate Accuracy, Brier score, ECE, NLL, and confident error rate on labeled public cases."""
+    endpoint = adapter.resolve_url(base_url)
+    cases = load_calibration_cases(suite=suite, limit=limit)
+
+    correct = 0
+    brier_sum = 0.0
+    nll_sum = 0.0
+    confs: list[float] = []
+    accs: list[float] = []
+    hi_conf_total = 0
+    hi_conf_correct = 0
+    hi_conf_wrong = 0
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
+        for case in cases:
+            bundle = DecisionBundle(bundle_id=case.case_id, context=case.context, questions=[case.question])
+            probs_map = await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)
+            probs = probs_map[case.question.qid]
+
+            pred = max(probs.items(), key=lambda kv: kv[1])[0]
+            p_max = float(max(probs.values()))
+            p_true_label = float(probs.get(case.expected_label, 0.0))
+            is_ok = pred == case.expected_label
+
+            # Multi-class / binary Brier score: sum_k (p_k - y_k)^2 (half for binary matches standard (p-y)^2)
+            if len(probs) == 2:
+                brier = (1.0 - p_true_label) ** 2
+            else:
+                brier = sum((p - (1.0 if k == case.expected_label else 0.0)) ** 2 for k, p in probs.items())
+
+            brier_sum += brier
+            nll_sum += -math.log(max(p_true_label, 1e-12))
+            correct += int(is_ok)
+            confs.append(p_max)
+            accs.append(float(is_ok))
+            if p_max >= 0.9:
+                hi_conf_total += 1
+                if is_ok:
+                    hi_conf_correct += 1
+                else:
+                    hi_conf_wrong += 1
+
+    n = len(cases)
+    # 10-bin Expected Calibration Error (ECE)
+    ece = 0.0
+    for b in range(10):
+        lo, hi = b / 10.0, (b + 1) / 10.0
+        idxs = [i for i, c in enumerate(confs) if (lo <= c <= hi if b == 9 else lo <= c < hi)]
+        if idxs:
+            avg_c = sum(confs[i] for i in idxs) / len(idxs)
+            avg_a = sum(accs[i] for i in idxs) / len(idxs)
+            ece += (len(idxs) / n) * abs(avg_a - avg_c)
+
+    return CalibrationResult(
+        suite=suite,
+        num_cases=n,
+        accuracy=round(correct / n, 5),
+        brier_score=round(brier_sum / n, 5),
+        ece=round(ece, 5),
+        nll=round(nll_sum / n, 5),
+        accuracy_at_0_9=round(hi_conf_correct / hi_conf_total, 5) if hi_conf_total > 0 else None,
+        confident_error_rate_at_0_9=round(hi_conf_wrong / n, 5),
+    )

@@ -1,0 +1,108 @@
+# DecisionX
+
+> **Disclaimer:** DecisionX is an independent, vendor-neutral open-source benchmark proposal and toolset, and is not affiliated with any formal vendor benchmark program.
+
+**DecisionX** is an open, hardware- and engine-neutral systems and Pareto benchmark standard for native **System-One decision models**—built to compare accelerators (NVIDIA GPUs, AMD GPUs, Google Cloud TPUs) and serving engines (`Flide`, `SGLang`, `vLLM`, `TorchTPU`) apples to apples across latency and throughput regimes.
+
+Read the complete design specification in [**docs/RFC-001-decisionx.md**](docs/RFC-001-decisionx.md).
+
+---
+
+## Why DecisionX Exists
+
+### System-One Decision Models
+Alongside generative language models that write text token by token, many production software workflows—guardrails, ticket and alert routing, multi-rule policy auditing, and agent control loops—rely on **System-One decision models** (such as `jaredpalmer/kev-27b` and `OmniJev/OneJev1.6-4B`). Given a **shared context** and a **bundle of typed questions** (binary checks, multiple-choice routing, ordinal scores), these models execute a single prefill forward pass with **zero autoregressive decode steps** and return calibrated probabilities for every question.
+
+Modern serving engines accelerate these calls with **exact state forking**: encoding the shared context once into attention KV cache (and, for hybrid architectures, recurrent linear-attention state), then branching every question in parallel with isolated masks so no question can leak attention into another.
+
+### The Gap Between Existing Benchmarks
+- **Generative serving suites (e.g., InferenceX):** Measure output throughput against decode interactivity (`tok/s/user`). Because decision models emit zero generated tokens, the decode-speed axis is undefined, single-config concurrency sweeps flatten into a vertical wall once saturated, and single-prompt traffic misses multi-question state forking.
+- **Decision capability leaderboards (e.g., S1MB, JevBench, SO-Arena):** Measure task accuracy and calibration, not accelerator throughput per physical chip under steady-state load.
+
+### What an Infrastructure Engineer Gets Out of DecisionX
+1. **Fair cross-hardware selection:** Sweeping each accelerator's valid parallelism layouts (`TP`, `DP`) and plotting the outer upper-left envelope reveals which chip and serving engine actually wins at any target latency—without forcing every platform onto one arbitrary sharding.
+2. **Actionable deployment recipe & fleet sizing:** Every knee point on the frontier corresponds to a concrete, saturated `(TP, DP, Precision)` configuration (`c = DP`, zero queueing), giving teams both the exact serving flags and the per-chip capacity needed to size production clusters.
+3. **Engine & compiler scoreboard:** Tracks whether new kernels, linear-attention solvers, or quantization paths genuinely expand a chip's frontier without degrading calibrated probabilities.
+
+---
+
+## Version 1 Standard (At a Glance)
+
+### Model Roster (Native System-One Only)
+- **Large Frontier Tier (27B Hybrid GDN + Attention):** `jaredpalmer/kev-27b`
+- **Compact Low-Latency Tier (4B):** `OmniJev/OneJev1.6-4B`
+
+### Canonical Stateless Workloads (`0%` Cross-Request Reuse)
+Like InferenceX, DecisionX reports factual latency and throughput curves without prescribing arbitrary SLAs:
+
+| ID | Archetype | Shared Context | Questions / Bundle | Question Mix |
+| :--- | :--- | :---: | :---: | :--- |
+| **`W1`** | **Inline Triage** | `1,024` tokens | `5` | 3 binary (`noul`), 2 four-way `choice` |
+| **`W2`** | **Multi-Rule Policy Audit** | `4,096` tokens | `15` | 8 binary, 5 `choice`, 2 ordinal `score` |
+| **`W3`** | **Long-Document Evaluation** | `16,384` tokens | `20` | 10 binary, 6 `choice`, 4 ordinal `score` |
+
+- **Performance payloads:** Deterministically sliced from a pinned, openly licensed public real-text corpus (e.g., FineWeb / Wikipedia snapshots, plus a built-in public-domain prose fallback for zero-download smoke tests) to exact token lengths with zero cross-request prefix reuse.
+- **Accuracy & calibration validation:** Never evaluated on synthetic prompts—validated strictly on labeled public suites (`hotchpotch/S1MB-english-v1`, Kev's public evaluation suite, and a built-in 10-case triage smoke check).
+
+### Primary Axes & Mandatory Integrity Gates
+- **Pareto Axes:** **p95 time to decision (ms, lower is better)** vs. **Decisions / sec / physical chip (higher is better)**, separated cleanly by precision (`BF16` vs. `FP8`).
+- **Gate 1 — Reliability:** `0` failed, timed-out, or non-finite responses across every concurrency point.
+- **Gate 2 — Same-Precision Branch-Isolation Exactness:** Bundled multi-question probabilities must match isolated single-question evaluation at the same precision with **`max TVD < 0.01`** (plus a correlated repeated-key stress test to catch linear-attention numerical instability).
+- **Gate 3 — Companion Calibration Table:** Publishes `Accuracy`, `Brier Score`, `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` per precision alongside the speed charts.
+
+---
+
+## Quick Start
+
+```bash
+pip install -e ".[dev]"
+
+# 1. Verify branch-isolation exactness (TVD < 0.01) and calibration
+decisionx verify \
+  --base-url http://127.0.0.1:8000 \
+  --adapter systemone \
+  --model jaredpalmer/kev-27b
+
+# 2. Run W1/W2/W3 concurrency ladder sweep (supports `systemone` and `sglang-decisions`)
+decisionx bench \
+  --base-urls http://127.0.0.1:8000 \
+  --adapter systemone \
+  --accelerator nvidia-b200 \
+  --physical-chips 1 \
+  --engine flide \
+  --model jaredpalmer/kev-27b \
+  --precision bf16 \
+  --tp 1 --dp 1 \
+  --workloads W1,W2,W3 \
+  --conc-list 1,2 \
+  --out-dir ./results/b200_flide_tp1
+
+# 3. Generate precision-separated Pareto charts, summary.csv, and CALIBRATION.md
+decisionx plot --input-dir ./results --out-dir ./report
+```
+
+## Repository Layout
+
+```text
+DecisionX/
+├── docs/RFC-001-decisionx.md          # Complete design specification (RFC)
+├── decisionx/                         # Installable Python package & CLI
+│   ├── adapters/                      # Wire adapters: /v1/systemone & /v1/decisions
+│   ├── workloads.py                   # W1/W2/W3 definitions & public-corpus slicer
+│   ├── verify.py                      # Same-precision TVD gate & calibration evaluator
+│   ├── bench.py                       # Async concurrency ladder & JSON artifact writer
+│   ├── plot.py                        # Precision-separated Pareto charts & CSV/MD tables
+│   └── schema.py                      # Canonical Pydantic v2 schema (`decisionx/v0.1`)
+├── tests/                             # Unit & offline end-to-end tests (`pytest -v`)
+└── inferencex_pr/experimental/decisionx/  # Thin integration track for InferenceX
+```
+
+## Planned for Version 2
+- **Multi-turn incremental agent sessions** with standardized concurrent session counts and cache-memory rules.
+- **Multimodal UI / screenshot triage** workloads for vision-capable System-One models.
+- **Optional economic & power overlays** (`$/1M decisions` and `decisions/sec/kW`).
+- **Expanded architectures & adapters** (MoE decision models, vLLM scoring endpoints).
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).
