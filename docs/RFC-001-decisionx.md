@@ -1,6 +1,6 @@
 # RFC: DecisionX — An Open Systems and Pareto Benchmark Standard for Decision Models
 
-- **Status:** Draft v0.4 (Submitted alongside DecisionX v1 CLI and TPU v7x / NVIDIA B200 integration tests)
+- **Status:** Draft v0.5 (Submitted alongside DecisionX v1 CLI and Cloud TPU v7x / NVIDIA B200 reference results)
 - **License:** Apache-2.0
 - **Disclaimer:** This is an independent, vendor-neutral open-source proposal and is not affiliated with any formal vendor benchmark program.
 
@@ -13,11 +13,11 @@ A specialized class of AI models—often called **System-One decision models**�
 Today, an infrastructure engineer tasked with serving a decision model in production has no standardized systems benchmark to guide their choices. Generative serving benchmarks are built around autoregressive token decoding, while existing decision-model leaderboards measure model intelligence and calibration rather than accelerator throughput and tail latency.
 
 This RFC defines **DecisionX**: an open, hardware- and engine-neutral systems benchmark for native System-One decision models. For an infrastructure engineer, DecisionX answers three concrete questions in one view:
-1. **Which accelerator and serving engine wins at my latency budget?** By plotting each platform's best achievable envelope—**decisions per second per physical chip** against **p95 time to decision**—teams can compare GPUs, TPUs, and serving engines apples to apples at any latency regime.
-2. **Which exact parallelism recipe and chip count should I deploy?** Every point on the frontier corresponds to a verified, saturated serving configuration (tensor parallelism, data parallelism, precision, and concurrency knee), translating directly into deployment flags and fleet sizing.
-3. **Are serving optimizations genuinely moving the hardware frontier without breaking probabilities?** Every result is gated by zero-failure reliability, same-precision branch-isolation exactness, and a companion public calibration table.
+1. **Which accelerator and serving engine wins at my latency budget?** By plotting each platform's empirical non-dominated envelope—**decisions per second per physical chip** against **p95 time to decision**—teams can compare GPUs, TPUs, and serving engines apples to apples across every latency regime.
+2. **Which exact deployment configuration should I run?** Every point on the frontier maps to a concrete, verified serving recipe (tensor parallelism, data parallelism, precision, and load operating point), translating directly into deployment flags and fleet sizing.
+3. **Are serving optimizations genuinely moving the frontier without degrading probabilities?** Every certified result is guarded by zero-failure reliability, branch-isolation exactness, measured state-forking efficiency, and public calibration validated against a trusted BF16 reference.
 
-This proposal ships alongside the **DecisionX v1** command-line harness, exactness verifier, and integration tests targeting both Cloud TPU v7x and NVIDIA B200.
+This proposal ships alongside the **DecisionX v1** command-line harness, exactness and calibration verifier, empirical Pareto plotter, and end-to-end integration tests targeting both Cloud TPU v7x and NVIDIA B200.
 
 ---
 
@@ -47,7 +47,7 @@ Because every question in a bundle refers to the same shared context, recomputin
 1. **Shared context pass:** The engine runs the shared context through the backbone once, producing the full-attention key-value cache and, for hybrid models like Qwen3.5 or Kev, the recurrent linear-attention state.
 2. **Isolated branch pass:** Each question in the bundle forks from that shared state and runs in parallel using an attention mask that allows every question to see the shared context and its own tokens, **never** the other questions in the bundle.
 
-When implemented correctly, exact state forking produces the exact same probability distribution as evaluating each question completely in isolation, while amortizing the cost of reading the shared context across the entire bundle.
+When implemented correctly, exact state forking produces the same probability distribution as evaluating each question completely in isolation, while amortizing the cost of reading the shared context across the entire bundle. For example, evaluating sixteen questions over a four-thousand-token context independently processes roughly eleven times as many tokens as a single forked pass—eliminating over ninety percent of redundant token work in theory.
 
 ---
 
@@ -61,14 +61,14 @@ Industry-standard LLM serving suites—most notably SemiAnalysis InferenceX and 
 
 When applied to prefill-only decision models, three structural mismatches appear:
 - **No decode-speed axis:** Decision models emit zero generated tokens, so time per output token and tokens per second per user are undefined.
-- **Different concurrency behavior:** In autoregressive serving, increasing concurrency trades decode speed for higher aggregate throughput along a smooth curve. In a prefill-only model on a fixed hardware layout, latency remains nearly constant while idle replicas fill up, then climbs steeply once requests begin queueing. Sweeping concurrency on a single configuration yields a near-vertical wall rather than an informative trade-off curve.
-- **Different request geometry:** Standard generative suites evaluate independent prompts, whereas production decision serving centers on **one shared context fanned out across multiple isolated questions**. Measuring how efficiently an engine executes exact state forking requires workloads shaped around multi-question bundles.
+- **Different batching and parallelism dynamics:** In autoregressive serving, increasing concurrency smoothly trades per-user decode speed for higher aggregate throughput. In prefill-only decision serving, throughput and tail latency depend simultaneously on **tensor parallelism** (how aggressively weights are sharded to shrink single-request latency), **data parallelism** (independent replicas), and **dynamic cross-request batching** (how well an engine packs concurrent prefill and branch work onto compute units before queueing sets in).
+- **Different request geometry:** Standard generative suites evaluate independent prompts, whereas production decision serving centers on **one shared context fanned out across multiple isolated questions**. Measuring how effectively an engine executes exact state forking requires workloads built around multi-question bundles and a direct measurement of forking efficiency.
 
 ### Why Capability Leaderboards Are Complementary, Not Sufficient
 
 The decision-model community already maintains strong capability benchmarks—including the System One Mosaic Benchmark (S1MB), JevBench, and SO-Arena. These benchmarks establish whether a model is accurate and well calibrated across binary, choice, and scoring tasks.
 
-However, capability leaderboards are not designed to measure accelerator efficiency under steady-state load. They do not normalize throughput to physical chips, sweep parallelism configurations, or verify whether serving-layer optimizations preserve branch isolation under concurrency.
+However, capability leaderboards are not designed to measure accelerator efficiency under steady-state load. They do not normalize throughput to physical chips, sweep parallelism and arrival rates, or verify whether serving-layer optimizations preserve branch isolation and reference quality under load.
 
 ### The DecisionX Differentiator
 
@@ -76,100 +76,93 @@ However, capability leaderboards are not designed to measure accelerator efficie
 | :--- | :--- | :--- | :--- |
 | **Core Question** | How efficiently does hardware generate text? | How accurate and calibrated is the model? | **How many verified decisions per chip can hardware and engines serve across latency regimes?** |
 | **Request Geometry** | Independent prompts with autoregressive decode | Isolated evaluation examples | **Shared context branching into bundled questions, prefill only** |
-| **Pareto Lever** | Concurrency vs. decode interactivity | Accuracy vs. model size | **Parallelism & precision vs. p95 time to decision** |
-| **Integrity Verification** | Standard LLM evaluation tabs | Task accuracy and calibration | **Same-precision branch-isolation gate + companion calibration table** |
+| **Pareto Lever** | Concurrency vs. decode interactivity | Accuracy vs. model size | **Empirical frontier across parallelism, batching, and arrival rate vs. p95 time to decision** |
+| **Integrity Verification** | Standard LLM evaluation tabs | Task accuracy and calibration | **Mandatory branch-isolation exactness + state-forking efficiency + BF16-referenced calibration** |
 
 ---
 
 ## 3. Approach and Design: Building the Benchmark Layer by Layer
 
-DecisionX is structured in four layers, each addressing a specific property of decision-model serving.
+DecisionX is structured in four layers, each addressing a specific systems property of decision-model serving.
 
-### Layer 1: Factual Multi-Question Workloads and Public Data Sources
+### Layer 1: Factual Workloads, Cache Hygiene, and Serving Modes
 
-Like InferenceX, DecisionX does not prescribe arbitrary latency targets or pass/fail SLAs. Instead, it defines **three factual stateless text workload shapes** spanning short, medium, and long contexts, reports the measured latency and throughput objectively, and lets each reader apply their own application budget to the curve:
+Like InferenceX, DecisionX does not prescribe arbitrary latency targets or pass/fail SLAs. Instead, it defines **three factual stateless text workload archetypes** spanning short, medium, and long contexts, reports measured latency and throughput objectively, and lets each reader apply their own application budget to the frontier:
 
 - **Inline Triage (1,024-token shared context, 5 bundled questions):** Models lightweight, high-frequency checks such as guardrails, routing, and tool gating.
 - **Multi-Rule Policy Audit (4,096-token shared context, 15 bundled questions):** Models evaluating a multi-rule rubric—such as compliance policies, security checks, or code review criteria—against a medium-length document in a single pass.
 - **Long-Document Evaluation (16,384-token shared context, 20 bundled questions):** Models deep auditing over long logs, contracts, or code diffs, stressing long-context attention and recurrent state kernels.
 
-Every bundle mixes binary, multiple-choice, and ordinal-scoring questions. All version 1 workloads are strictly stateless across requests (zero cross-request prefix reuse) so that intra-request state forking is measured cleanly without conflating it with multi-turn session cache policies.
+Every bundle mixes binary, multiple-choice, and ordinal-scoring questions. All version 1 workloads are strictly stateless across requests (**zero cross-request prefix reuse**) so that intra-request state forking is measured cleanly without conflating it with multi-turn session caching.
 
-#### Public Corpus, Deterministic Generation, and Accuracy Validation
+#### Public Corpus, Exact Tokenization, and Cache-Contamination Prevention
 
-DecisionX cleanly separates **performance payloads** from **labeled accuracy evaluation** so that both token lengths and ground-truth labels are reproducible and transparent:
+DecisionX cleanly separates **performance payloads** from **labeled accuracy evaluation** and enforces strict hygiene rules for certified submissions:
 
-1. **Performance Payloads (Public Real-Text Corpus):** Contexts are sliced deterministically from a pinned, openly licensed public text corpus (such as FineWeb or Wikipedia snapshots, version-pinned and credited in the harness manifest) and truncated to the exact target token length using each model's native tokenizer, paired with deterministic typed question templates. Using real public prose rather than uniform random tokens ensures realistic attention and linear-attention dynamics while maintaining exact length control across engines and accelerators.
-2. **Accuracy and Calibration Validation (Labeled Public Suites):** Model quality is never measured on synthetic performance prompts. Instead, the companion calibration check evaluates every submitted precision against established, labeled public suites—specifically a pinned slice of **S1MB (System One Mosaic Benchmark)** and open model evaluation suites such as **Kev's public smoke evaluation set**—measuring ground-truth accuracy, Brier score, expected calibration error (ECE), and high-confidence error rate.
+1. **Performance Payloads (Public Real-Text Corpus):** Contexts are sliced deterministically from a pinned, openly licensed public prose corpus (such as FineWeb, Wikipedia snapshots, or the harness's built-in public-domain prose set) and truncated to the exact target token length using each model's pinned tokenizer. Runs without exact tokenization are flagged as experimental and excluded from certified comparisons.
+2. **Disjoint Warmup and Measurement Datasets:** Warmup requests and every individual sweep point (across workloads, concurrency levels, arrival rates, and repeated trials) draw from strictly disjoint random seeds and unique record headers. This prevents prefix-caching engines from scoring artificial cross-request cache hits during stateless sweeps.
+3. **Two Complementary Serving Modes:** Inspired by established systems benchmarks without imposing application-specific SLAs, DecisionX supports both:
+   - **Online Mode (Open-Loop Poisson Arrivals):** Dispatches requests on a Poisson arrival schedule across target arrival rates, eliminating coordinated omission so p95 and p99 latencies reflect true queueing behavior under bursty production traffic.
+   - **Offline / Saturation Mode (Closed-Loop Concurrency Sweep):** Sweeps fixed concurrency ladders across minimum steady-state duration windows and repeated trials to measure peak sustained throughput and per-chip efficiency.
+4. **Accuracy and Calibration Validation (Labeled Public Suites):** Model quality is never measured on synthetic performance prompts. Instead, every certified submission is evaluated on established labeled public suites—including binary, multiple-choice, and ordinal-scoring splits of **S1MB (System One Mosaic Benchmark)**—measuring ground-truth accuracy, Brier score, expected calibration error (ECE), negative log-likelihood, and high-confidence error rate.
 
-### Layer 2: Operating Point Selection, the Pareto Frontier, and What an Infrastructure Engineer Gets Out of It
+### Layer 2: Empirical Pareto Selection and What an Infrastructure Engineer Gets Out of It
 
-A natural question arises when looking at a parallelism sweep: *if DecisionX tests several parallelism configurations and connects them into a curve, what is an infrastructure engineer actually learning?*
+A natural question arises when looking at a multi-dimensional sweep: *if DecisionX tests several parallelism layouts and load levels and connects them into a curve, what is an infrastructure engineer actually learning?*
 
-The answer is **not** merely "how to tune one chip"—it is **three things at once**:
+The answer is **three concrete engineering outcomes in one view**:
 
-1. **Fair cross-hardware comparison (the true platform envelope):** Different accelerators have different memory capacities, compute-to-bandwidth ratios, and interconnect topologies. Comparing a GPU and a TPU at the same arbitrary tensor-parallelism setting (for example, forcing both to TP=2) is unfair to whichever chip prefers a different sharding. Sweeping each platform's valid parallelism layouts and taking the **outer upper-left envelope** reveals what each accelerator-plus-engine stack is *actually capable of* across the entire latency spectrum.
-2. **Actionable deployment recipe and fleet sizing:** Because every point on a platform's envelope is tied to a concrete configuration (precision, tensor parallelism, data parallelism, and concurrency knee), an engineer who knows their application's latency ceiling simply reads vertically at that latency to see **which platform wins, which exact parallelism recipe to deploy on it, and how many physical chips are needed** to serve target traffic without queueing.
-3. **Objective tracking of software and kernel progress:** For serving-engine and compiler engineers, the Pareto envelope acts as a clear scoreboard—showing whether a new attention kernel, linear-attention solver, or FP8 path actually shifts a chip's frontier upward (more throughput) or leftward (lower latency).
-
-Constructing that frontier happens in two clean steps.
-
-#### Step A: Finding the Saturated Knee of One Configuration
-
-Consider a single serving layout—for example, four independent replicas running with data parallelism equal to four.
-- At concurrency 1 through 4, each incoming request lands on an idle replica immediately. Latency stays nearly flat while aggregate throughput climbs linearly up to 4x.
-- Above concurrency 4 (at concurrency 8, 16, and beyond), all replicas are already busy. Throughput plateaus near its hardware ceiling, while incoming requests wait in a queue and p95 latency climbs proportionally.
-
-The **saturated knee**—where concurrency equals the number of independent replicas—represents the highest throughput that configuration achieves before queueing inflates tail latency. DecisionX records this knee as the configuration's primary operating point, with a light dotted tail to double concurrency to verify stable queueing behavior.
-
-#### Step B: Connecting Knees Across Parallelism to Form the Platform Frontier
-
-Repeating Step A across a platform's tensor-parallel and data-parallel layouts traces the full trade-off curve for that hardware and engine:
-- **Wider tensor parallelism** shards model weights across more chips per request, multiplying memory bandwidth per call and shifting the knee leftward toward lower p95 latency.
-- **Wider data parallelism** places independent replicas on fewer chips, removing cross-chip communication overhead and shifting the knee upward toward higher **decisions per second per physical chip**.
+1. **Fair cross-hardware comparison (the true platform envelope):** Different accelerators and serving engines saturate differently. Some engines run lockstep per-replica execution where throughput peaks right as concurrency matches data parallelism; others use dynamic continuous batching where a single replica gains substantial throughput as concurrent requests pack together. Rather than prescribing a single fixed concurrency rule, DecisionX sweeps concurrency or arrival rate independently across every valid parallelism layout and computes the **empirical non-dominated Pareto frontier** across all verified operating points.
+2. **Actionable deployment recipe and fleet sizing:** Every point on a platform's empirical frontier is tagged with its exact configuration (precision, tensor parallelism, data parallelism, and concurrency or arrival rate). An engineer who knows their application's latency ceiling reads vertically at that latency to see **which accelerator and engine wins, which exact sharding recipe to deploy, and how many physical chips are needed** to carry peak traffic safely.
+3. **Objective tracking of software and kernel progress:** For serving-engine and compiler teams, the frontier acts as a clear scoreboard—showing whether a new attention kernel, linear-attention solver, continuous batcher, or quantization path shifts a chip's envelope upward (more throughput) or leftward (lower tail latency).
 
 ```mermaid
 flowchart LR
-    subgraph StepA["Step A: Sweep Concurrency on ONE Config (e.g., DP=4)"]
-        direction LR
-        C1["c = 1..3<br/>Under-utilized<br/>(Flat latency, low tput)"] --> KNEE["c = DP (4)<br/>SATURATED KNEE<br/>(Peak tput before queueing)"]
-        KNEE --> Q["c = 2xDP (8+)<br/>Queueing regime<br/>(Latency climbs, tput flat)"]
+    subgraph Sweep["Step A: Sweep Valid (TP, DP, Load) Operating Points"]
+        direction TB
+        L1["Low Load / Wide TP<br/>Lowest p95 latency<br/>(Strict-latency regime)"]
+        L2["Dynamic Batching & Balanced TP<br/>Rising throughput with<br/>moderate latency trade-off"]
+        L3["High Load / Wide DP<br/>Peak dec/s per chip<br/>(Max-efficiency regime)"]
     end
 
-    subgraph StepB["Step B: Connect Knees Across Parallelism -> Platform Envelope"]
+    subgraph Filter["Step B: Empirical Pareto Extraction"]
         direction LR
-        TP4["TP=4 Knee<br/>Lowest p95 latency<br/>(Strict-latency recipe)"] --- TP2["TP=2 Knee<br/>Balanced latency<br/>and chip efficiency"]
-        TP2 --- DP["TP=1 · DP=N Knee<br/>Peak dec/s per chip<br/>(Max-efficiency recipe)"]
+        GATE["Enforce Hard Gates<br/>0 failures + Exactness<br/>+ Reference Quality"] --> ENV["Keep Strictly<br/>Non-Dominated Points<br/>Across All (TP, DP, c)"]
     end
 
-    KNEE ==>|"One knee per<br/>(TP, DP) config"| StepB
+    L1 --> GATE
+    L2 --> GATE
+    L3 --> GATE
+    ENV ==> OUT["Platform Frontier Curve<br/>Every point labeled with<br/>exact (TP, DP, load) recipe"]
 ```
 
 #### Reading the Output Chart (Illustrative Sketch — Not Measured Data)
 
-When two platforms (or two serving engines on the same chip) are plotted together, an infrastructure engineer reads the chart vertically at their target latency to pick both the **winning stack** and the **exact recipe to deploy**:
+When two platforms (or two serving engines on the same chip) are plotted together, dominated points appear faintly in the background to show the full sweep landscape, while bold lines trace each stack's empirical non-dominated frontier:
 
 ```mermaid
 xychart-beta
-    title "Illustrative DecisionX Frontier: Platform A vs. Platform B (Not Measured Data)"
-    x-axis "p95 Time to Decision (ms, Left = Faster)" [120, 180, 240, 360, 500]
-    y-axis "Decisions / sec / Physical Chip (Higher = Better)" 0 --> 60
-    line "Platform A (TP=4 -> TP=2 -> TP=1 DP=N)" [18, 28, 46, 48, 49]
-    line "Platform B (TP=4 -> TP=2 -> TP=1 DP=N)" [12, 22, 34, 38, 39]
+    title "Illustrative DecisionX Empirical Frontier: Platform A vs. Platform B (Not Measured Data)"
+    x-axis "p95 Time to Decision (ms, Left = Faster)" [60, 120, 200, 350, 500]
+    y-axis "Decisions / sec / Physical Chip (Higher = Better)" 0 --> 90
+    line "Platform A Empirical Frontier" [35, 58, 74, 82, 85]
+    line "Platform B Empirical Frontier" [20, 34, 44, 48, 49]
 ```
 
 All primary charts plot **p95 time to decision (horizontal, lower is better)** against **decisions per second per physical accelerator chip (vertical, higher is better)**. Normalizing strictly to physical chips in version 1 keeps the core benchmark focused on hardware and compiler performance without introducing volatile cloud pricing assumptions.
 
-### Layer 3: Precision Separation and the Anti-Cheating Contract
+### Layer 3: Precision Separation, Certification Tiers, and the Anti-Cheating Contract
 
-Decision models face two distinct quality risks under aggressive serving optimization: **quantization drift** (where lower-precision weights or states hurt probability calibration) and **branch leakage** (where an engine packs multiple questions into one sequence with text delimiters instead of true state-forking masks, causing questions to subtly influence each other's probabilities).
+Decision models face three distinct integrity risks under aggressive serving optimization: **branch leakage** (packing multiple questions into one sequence without true isolation masks so questions influence each other), **quantization or kernel degradation** (where both bundled and isolated paths degrade together relative to the original checkpoint), and **unverified bypasses** (omitting checks or testing only one replica).
 
-DecisionX mirrors InferenceX's separation of speed charts from evaluation tables and adds one mandatory serving-exactness gate:
+DecisionX separates **Certified** results from **Experimental** runs and enforces four mandatory safeguards:
 
-1. **Zero-Failure Enforcement:** Every recorded operating point must finish with zero failed requests, timeouts, or non-finite probability outputs.
-2. **Precision-Separated Chart Views:** Following InferenceX, BF16 and FP8 results are presented in separate precision views (with explicit precision labels whenever compared) so lower-precision runs are never silently mixed into higher-precision curves.
-3. **Mandatory Same-Precision Branch-Isolation Gate:** Before throughput measurements are accepted, the harness evaluates a deterministic set of multi-question bundles twice at the **same precision**—once as bundled multi-question requests and once as completely independent single-question requests—plus a small repeated-pattern stress set designed to expose numerical instability in linear-attention layers. The maximum Total Variation Distance between bundled and isolated probabilities must stay below **0.01**. Because both passes run at the same precision, this gate strictly tests serving-engine exactness without penalizing quantization formats.
-4. **Companion Calibration Table:** Alongside the speed charts, every submitted model and precision reports accuracy, Brier score, expected calibration error, and confident error rate on the labeled public evaluation suites.
+1. **Zero-Failure and Strict Probability Validation:** Every operating point must finish with zero failed requests, timeouts, non-finite outputs, malformed option sets, or unnormalized probability sums.
+2. **Precision-Separated Chart Views:** Following InferenceX, BF16 and FP8 results are presented in separate precision views (grouped cleanly by accelerator, engine, and engine version) so lower-precision or incompatible engine builds are never silently pooled together.
+3. **Mandatory Same-Precision Branch-Isolation Gate and State-Forking Efficiency:** Before any certified sweep is accepted, the harness evaluates every requested workload twice at the **same precision**—once as bundled multi-question requests and once as isolated single-question requests—spot-checks every data-parallel replica endpoint, and runs a repeated-pattern stress set designed to expose linear-attention numerical instability.
+   - To pass, every replica must show **zero confident top-1 prediction flips**, **zero non-finite stress outputs**, **mean Total Variation Distance below 0.005**, and **maximum Total Variation Distance below 0.02** (calibrated to accommodate natural BF16 accumulation variance across deep hybrid layers while reliably rejecting delimiter leakage and unstable dynamic quantization). Skipping verification automatically fails the hard gates so unverified runs can never enter default certified plots.
+   - Using the exact same bundled and isolated timings at zero extra cost, DecisionX also reports **State-Forking Efficiency**: the measured end-to-end speedup of bundled execution versus independent single-question calls, compared directly against the theoretical token-work reduction. This exposes how effectively an engine exploits state sharing rather than only measuring raw chip speed.
+4. **Companion Calibration and Trusted BF16 Reference Check:** Alongside the speed charts, every certified model and precision reports accuracy, Brier score, expected calibration error, negative log-likelihood, and confident error rate on labeled public suites. Optimized or quantized engines can additionally be gated against a pinned **trusted BF16 reference evaluation** (bounding accuracy drop and Brier score regression), ensuring that an engine cannot pass branch isolation simply by being equally wrong on both bundled and isolated calls.
 
 ### Layer 4: Focused Version 1 Model Roster
 
@@ -181,37 +174,38 @@ To keep version 1 apples-to-apples across accelerators and serving engines, the 
 
 ## 4. Key Features Shipping in DecisionX v1
 
-DecisionX v1 ships directly alongside this RFC as a standalone, installable open-source tool with a thin experimental integration track for InferenceX:
+DecisionX v1 ships directly alongside this RFC as a standalone, installable open-source benchmark suite with a thin experimental integration track for InferenceX:
 
-1. **Protocol-Neutral Benchmark Runner:** A single asynchronous client supporting native System-One endpoints (such as Flide and Kev servers) and SGLang's Decisions endpoint, sending identical seeded payloads across engines.
-2. **Integrated Exactness and Calibration Verifier:** Automated pre-sweep verification enforcing zero failures, same-precision bundled-versus-isolated branch exactness, correlated-key stability, and companion public-suite calibration reporting.
-3. **Deterministic Pareto Plotter:** Automated generation of precision-separated light and dark Pareto charts from canonical JSON submission artifacts, plotting each configuration's saturated knee alongside its double-concurrency queueing tail.
-4. **Cross-Hardware Integration Tests:** Reproducible end-to-end integration tests validated against both **Cloud TPU v7x** and **NVIDIA B200** so contributors can verify new engines and hardware targets cleanly from day one.
+1. **Protocol-Neutral Closed-Loop and Open-Loop Runner:** A single asynchronous client supporting native System-One endpoints (such as Flide and Kev servers) and SGLang's Decisions endpoint, with disjoint warmup/sweep seeds, duration-based steady-state windows, repeated trials, open-loop Poisson arrivals, and optional raw per-request latency export.
+2. **Non-Bypassable Exactness, State-Forking, and Calibration Verifier:** Automated multi-replica verification enforcing strict probability validation, branch-isolation exactness, correlated-key stability, measured state-forking speedup, labeled S1MB calibration (binary, choice, and ordinal score), and optional BF16 reference-quality checks.
+3. **Empirical Pareto Plotter:** Automated generation of precision-separated light and dark Pareto charts from canonical JSON artifacts, extracting the true non-dominated frontier across all verified parallelism and load configurations while displaying dominated sweeps faintly for context.
+4. **Cross-Hardware Integration Tests and Reference Runs:** Reproducible end-to-end integration recipes validated against both **Cloud TPU v7x** and **NVIDIA B200** so contributors can test new engines and accelerators cleanly from day one.
 
 ---
 
 ## 5. Example: How an Infrastructure Engineer Uses DecisionX
 
-DecisionX turns a complex matrix of accelerators, serving engines, and parallelism flags into concrete infrastructure decisions.
+DecisionX turns a complex matrix of accelerators, serving engines, batching policies, and sharding flags into concrete infrastructure decisions.
 
 Consider an infrastructure engineer preparing to deploy a 27-billion-parameter System-One model across two internal services with very different latency profiles:
 
-1. **Choosing hardware and recipe for a latency-sensitive service (Inline Guardrail):** Because this service sits on the synchronous path of a user-facing application, the engineer opens the **Inline Triage** chart for their required precision, locates their latency ceiling on the horizontal axis, and reads upward across platforms. The highest curve at that point tells them **which accelerator and serving engine wins** at that latency, and hovering or inspecting that knee gives them **the exact tensor-parallel recipe and per-chip capacity** to provision.
-2. **Sizing a fleet for a throughput-sensitive service (Background Compliance Audit):** This service evaluates fifteen policy rules over four-thousand-token documents asynchronously, where maximizing decisions per chip drives fleet efficiency. On the **Multi-Rule Policy Audit** chart, the engineer looks toward the upper-right knee—typically data-parallel single-chip replicas—reads the peak decisions per second per chip, and divides their target peak traffic by that number to size the cluster without guessing or accidentally running in the queueing regime.
-3. **Auditing probability integrity before rollout:** Before adopting a winning engine or FP8 recipe, the engineer checks that the submission passed the **same-precision branch-isolation gate** (proving bundled questions match isolated evaluation within 0.01 Total Variation Distance) and reviews the **companion calibration table** to confirm Brier score and high-confidence error rate stayed intact on labeled public evaluations.
+1. **Choosing hardware and recipe for a latency-sensitive service (Inline Guardrail):** Because this service sits on the synchronous path of a user-facing application, the engineer opens the **Inline Triage** empirical frontier for their required precision, locates their latency ceiling on the horizontal axis, and reads upward across platforms. The highest curve at that point identifies **which accelerator and serving engine wins** at that latency, and the point's label specifies **the exact tensor-parallel and load operating recipe** to deploy.
+2. **Sizing a fleet for a throughput-sensitive service (Background Compliance Audit):** This service evaluates fifteen policy rules over four-thousand-token documents asynchronously, where maximizing verified decisions per chip drives fleet efficiency. On the **Multi-Rule Policy Audit** chart, the engineer looks toward the upper-right region of the frontier, reads the sustained decisions per second per chip, and inspects the **State-Forking Efficiency** table to verify the serving engine is amortizing shared context cleanly rather than bottlenecking on kernel or scheduling overhead.
+3. **Auditing probability integrity before rollout:** Before adopting a winning engine or lower-precision configuration, the engineer confirms the run carries **Certified** status—verifying exact tokenization, all-replica branch isolation, and zero calibration regression relative to the trusted BF16 reference on labeled public suites.
 
-For serving-engine and compiler teams (across Flide, SGLang, vLLM, and accelerator backends), the exact same charts serve as a regression and hill-climbing scoreboard—making it immediately visible when a new kernel or sharding strategy expands a chip's Pareto envelope.
+For serving-engine and compiler teams (across Flide, SGLang, vLLM, and accelerator backends), the exact same frontier and state-forking efficiency tables serve as a regression and optimization scoreboard.
 
 ---
 
 ## 6. Planned for Version 2
 
-Version 1 intentionally keeps the benchmark focused on stateless text bundles and per-chip hardware throughput. The following capabilities are consolidated for **DecisionX v2**:
+Version 1 establishes the core stateless benchmark, empirical Pareto methodology, and certification harness. The following capabilities are consolidated for **DecisionX v2**:
 
-- **Multi-Turn Incremental Agent Sessions:** Benchmarking growing multi-turn traces (for example, 1k to 32k tokens across turns with high prefix reuse) with explicitly standardized concurrent session counts and cache-memory rules to measure prefix and recurrent-state caching fairly under realistic eviction pressure.
-- **Multimodal Decision Workloads:** Image and UI-screenshot triage archetypes for multimodal System-One models such as OneJev.
-- **Economic and Power Overlays:** Optional secondary views normalizing throughput by transparent public cloud pricing (cost per million decisions) and datacenter power draw (decisions per second per kilowatt).
-- **Expanded Model and Adapter Coverage:** Adding mixture-of-experts decision architectures (such as Gemma-4 decision models), additional wire adapters (such as vLLM scoring endpoints), and optional cross-precision overlay views.
+- **Stateful Multi-Turn Agent Sessions:** Benchmarking growing multi-turn agent traces (for example, 1k to 32k tokens across sequential turns with high prefix reuse) under standardized concurrent session counts and cache-memory rules to measure prefix and recurrent-state caching fairly under realistic eviction pressure.
+- **Isolated Microbenchmark & Decision-Inference Roofline Suite:** Sweeping context length, question fan-out, branch token length, and answer-option count independently around a reference point—paired with memory-bandwidth, compute-utilization, and state-movement instrumentation to explain *why* specific architectures and kernels win.
+- **Multimodal Decision Workloads:** Image and UI-screenshot triage archetypes for multimodal System-One models.
+- **Economic and Power Overlays:** Optional secondary views normalizing verified throughput by transparent public cloud pricing (cost per million decisions) and datacenter power draw (decisions per second per kilowatt).
+- **Expanded Model and Adapter Coverage:** Adding mixture-of-experts decision architectures (such as Gemma-4 decision models), additional wire adapters (such as vLLM scoring endpoints), and optional quality-matched comparison tracks.
 
 ---
 
@@ -219,10 +213,10 @@ Version 1 intentionally keeps the benchmark focused on stateless text bundles an
 
 DecisionX is designed as an open, collaborative standard. Contributions are especially welcome in four areas:
 
-- **Verification and Stress Suites:** Expanding the branch-isolation test set and correlated-key numerical stress cases to catch subtle kernel edge cases across new architectures.
-- **Public Calibration Slices:** Contributing standardized adapters for additional open, labeled System-One evaluation datasets alongside S1MB and Kev's evaluation suite.
-- **Serving Engine Adapters:** Adding and maintaining clean wire adapters for additional runtimes as native decision endpoints evolve across the ecosystem.
-- **Verified Hardware Baselines:** Submitting reproducible operating points and integration test coverage across additional GPU, TPU, and custom AI accelerator families.
+- **Verification and Reference Suites:** Expanding correlated-key stress tests, trusted BF16 reference baselines, and standardized adapters for additional open, labeled System-One evaluation datasets alongside S1MB.
+- **State-Forking & Roofline Instrumentation:** Refining analytical token-work models and hardware-counter telemetry across hybrid linear-attention and full-attention architectures.
+- **Serving Engine Adapters:** Adding and maintaining clean wire adapters as native decision endpoints mature across Flide, SGLang, vLLM, and accelerator-native runtimes.
+- **Certified Hardware Baselines:** Submitting reproducible certified operating points across additional GPU, TPU, workstation, and custom AI accelerator families.
 
 ---
 
@@ -235,15 +229,17 @@ DecisionX is designed as an open, collaborative standard. Contributions are espe
 | Multi-Rule Policy Audit | 4,096 tokens | 15 | 8 binary, 5 choice, 2 ordinal score | 0% |
 | Long-Document Evaluation | 16,384 tokens | 20 | 10 binary, 6 choice, 4 ordinal score | 0% |
 
-### Mandatory Submission Gates
+### Mandatory Certification Gates
 | Gate | Requirement | Scope |
 | :--- | :--- | :--- |
-| Reliability | Zero failed, timed-out, or non-finite responses | Every operating point |
-| Branch Isolation | Maximum Total Variation Distance below 0.01 (bundled vs. isolated) | Same precision, before sweep |
-| Calibration | Accuracy, Brier score, ECE, and confident error rate at p ≥ 0.9 | Companion table on labeled public suites |
+| Reliability & Wire Validity | Zero failed, timed-out, non-finite, or unnormalized responses; exact expected option keys | Every operating point |
+| Branch Isolation (Gate 1) | `max TVD < 0.02`, `mean TVD < 0.005`, `0` confident top-1 flips, `0` stress failures (bundled vs. isolated) | Same precision, all DP replicas, before sweep |
+| State-Forking Efficiency | Measured bundled speedup vs. sum of isolated single-question calls and theoretical token reduction | Reported alongside Gate 1 |
+| Calibration & Reference Quality (Gate 2) | Accuracy, Brier score, ECE, NLL, and confident error rate at `p >= 0.9` on labeled public suites; optional delta bound vs. trusted BF16 reference | Companion table per model and precision |
+| Tokenization & Cache Hygiene | Disjoint warmup and per-point seeds; exact model tokenization required for `certified` tier | Every certified sweep |
 
 ### Canonical Result Record (One JSON File per Operating Point)
-- **Environment:** Schema version, accelerator identifier, physical chip count, topology, serving engine name and version, protocol adapter.
-- **Configuration:** Model identifier, weight and state precision, tensor parallelism, data parallelism, expert parallelism (if applicable).
-- **Workload & Performance:** Archetype name, context length, questions per bundle, concurrency level, completed and failed request counts, total and per-chip decisions per second, and p50/p95/p99 latency in milliseconds.
-- **Verification Gates:** Measured maximum Total Variation Distance, pass/fail flag, calibration dataset name, accuracy, Brier score, expected calibration error, and confident error rate.
+- **Provenance & Certification:** Schema version, UTC timestamp, certification tier (`certified` or `experimental`), accelerator identifier, physical chip count, topology, serving engine name, version, optional commit SHA and container digest, protocol adapter, model identifier, checkpoint and tokenizer hashes, and weight/state precision.
+- **Configuration & Load:** Tensor, data, and expert parallelism; workload archetype, context length, exact-tokenization flag, questions per bundle, load mode (`closed_loop` or `open_loop`), concurrency or Poisson arrival rate, trial index, minimum duration, and disjoint random seed.
+- **Performance:** Completed and failed request counts, wall time, total and per-chip decisions per second, records per second per chip, p50/p95/p99/mean latency in milliseconds, and optional raw per-request latencies.
+- **Verification Gates:** Reliability flag, multi-replica exactness metrics (`max_tvd`, `mean_tvd`, `top1_moved_count`, stress counts, state-forking efficiency), calibration metrics, and optional BF16 reference-quality comparison.

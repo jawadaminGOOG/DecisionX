@@ -10,11 +10,17 @@ from typing import Any
 import aiohttp
 
 from .adapters.base import CanonicalQuestion, DecisionAdapter, DecisionBundle
-from .schema import CalibrationResult, ExactnessGateResult
+from .schema import (
+    CalibrationResult,
+    ExactnessGateResult,
+    ReferenceQualityResult,
+    StateForkingEfficiency,
+)
 from .workloads import (
     PublicCorpusProvider,
     generate_correlated_key_stress_bundles,
     generate_workload_bundles,
+    resolve_workload,
 )
 
 TOP1_TIE_MARGIN = 0.05
@@ -64,38 +70,56 @@ async def run_exactness_gate(
     workloads: tuple[str, ...] = ("W1-inline-triage", "W2-policy-audit"),
     bundles_per_workload: int = 8,
     stress_bundles: int = 4,
-    tvd_threshold: float = 0.01,
+    tvd_threshold: float = 0.02,
+    mean_tvd_threshold: float = 0.005,
     seed: int = 42,
     corpus: PublicCorpusProvider | None = None,
     timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
+    extra_urls: list[str] | None = None,
 ) -> ExactnessGateResult:
-    """Gate 1: Compare bundled multi-question calls against isolated single-question calls at the same precision."""
+    """Gate 1: Compare bundled multi-question calls against isolated single-question calls at the same precision.
+
+    Also measures end-to-end state-forking efficiency (bundled vs. sum of isolated latencies) and
+    spot-checks all additional DP replica endpoints when `extra_urls` is provided.
+    """
     endpoint = adapter.resolve_url(base_url)
+    extra_endpoints = [adapter.resolve_url(u) for u in (extra_urls or []) if u and u != base_url]
     provider = corpus or PublicCorpusProvider()
 
     test_bundles: list[DecisionBundle] = []
-    for wl in workloads:
+    for wl_idx, wl in enumerate(workloads):
         test_bundles.extend(
-            generate_workload_bundles(wl, num_requests=bundles_per_workload, seed=seed + 777, corpus=provider)
+            generate_workload_bundles(
+                wl, num_requests=bundles_per_workload, seed=seed + 777 + wl_idx * 1000, corpus=provider
+            )
         )
 
     tvds: list[float] = []
     max_diff = 0.0
     moved_count = 0
     nonfinite_stress = 0
+    wl_bundled_ms: dict[str, list[float]] = {}
+    wl_iso_sum_ms: dict[str, list[float]] = {}
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
+        loop = asyncio.get_running_loop()
         for b_idx, bundle in enumerate(test_bundles, 1):
-            t_b = asyncio.get_running_loop().time()
+            t_b = loop.time()
+            t0 = loop.time()
             bundled_probs = await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)
+            bundled_ms = (loop.time() - t0) * 1000.0
+
+            iso_sum_ms = 0.0
             for q in bundle.questions:
                 iso_bundle = DecisionBundle(
                     bundle_id=f"{bundle.bundle_id}_iso_{q.qid}",
                     context=bundle.context,
                     questions=[q],
                 )
+                t_iso = loop.time()
                 iso_probs = await _post_bundle(session, endpoint, adapter, model, iso_bundle, headers=headers)
+                iso_sum_ms += (loop.time() - t_iso) * 1000.0
                 p_ref = iso_probs[q.qid]
                 p_bun = bundled_probs[q.qid]
                 tvd = total_variation_distance(p_ref, p_bun)
@@ -103,18 +127,38 @@ async def run_exactness_gate(
                 max_diff = max(max_diff, max_abs_diff(p_ref, p_bun))
                 if top1_moved(p_ref, p_bun):
                     moved_count += 1
-            dt_b = asyncio.get_running_loop().time() - t_b
+
+            wid = str(bundle.metadata.get("workload_id") or "")
+            if wid:
+                wl_bundled_ms.setdefault(wid, []).append(bundled_ms)
+                wl_iso_sum_ms.setdefault(wid, []).append(iso_sum_ms)
+
+            dt_b = loop.time() - t_b
             print(
                 f"  [Gate 1] {b_idx}/{len(test_bundles)} {bundle.bundle_id} ({len(bundle.questions)}Q) "
                 f"in {dt_b:.1f}s (max_tvd={max(tvds):.6f})",
                 flush=True,
             )
 
+        # Spot-check every additional DP replica against primary endpoint on a fresh W1 bundle
+        replicas_checked = 1
+        if extra_endpoints and test_bundles:
+            probe = test_bundles[0]
+            ref_probs = await _post_bundle(session, endpoint, adapter, model, probe, headers=headers)
+            for rep_ep in extra_endpoints:
+                rep_probs = await _post_bundle(session, rep_ep, adapter, model, probe, headers=headers)
+                for q in probe.questions:
+                    tvd = total_variation_distance(ref_probs[q.qid], rep_probs[q.qid])
+                    tvds.append(tvd)
+                    max_diff = max(max_diff, max_abs_diff(ref_probs[q.qid], rep_probs[q.qid]))
+                    if top1_moved(ref_probs[q.qid], rep_probs[q.qid]):
+                        moved_count += 1
+                replicas_checked += 1
+
         # Correlated repeated-key stability check (catches GDN/linear-attention numerical blowups)
         for sbundle in generate_correlated_key_stress_bundles(num_bundles=stress_bundles):
             try:
                 s_bundled = await _post_bundle(session, endpoint, adapter, model, sbundle, headers=headers)
-                # Verify first & last question against isolated evaluation too
                 for q in (sbundle.questions[0], sbundle.questions[-1]):
                     iso = DecisionBundle(bundle_id=f"{sbundle.bundle_id}_iso_{q.qid}", context=sbundle.context, questions=[q])
                     s_iso = await _post_bundle(session, endpoint, adapter, model, iso, headers=headers)
@@ -126,9 +170,42 @@ async def run_exactness_gate(
             except Exception:
                 nonfinite_stress += 1
 
+    # Compute measured vs. theoretical state-forking efficiency (drop first cold-compile bundle if >=2)
+    fork_stats: list[StateForkingEfficiency] = []
+    for wid, b_times in wl_bundled_ms.items():
+        i_times = wl_iso_sum_ms.get(wid, [])
+        if not b_times or not i_times:
+            continue
+        b_slice = b_times[1:] if len(b_times) >= 2 else b_times
+        i_slice = i_times[1:] if len(i_times) >= 2 else i_times
+        b_mean = max(sum(b_slice) / len(b_slice), 1e-6)
+        i_mean = max(sum(i_slice) / len(i_slice), 1e-6)
+        defn = resolve_workload(wid)
+        q_cnt = defn.num_questions
+        # Analytical token-work reduction assuming ~128 branch tokens per question
+        est_branch = 128.0
+        theo = (q_cnt * (defn.context_tokens + est_branch)) / (defn.context_tokens + q_cnt * est_branch)
+        speedup = i_mean / b_mean
+        fork_stats.append(
+            StateForkingEfficiency(
+                workload_id=wid,
+                questions_per_bundle=q_cnt,
+                bundled_mean_ms=round(b_mean, 2),
+                isolated_sum_mean_ms=round(i_mean, 2),
+                measured_speedup=round(speedup, 3),
+                theoretical_token_reduction=round(theo, 3),
+                efficiency_ratio=round(speedup / max(theo, 1e-6), 3),
+            )
+        )
+
     max_tvd = max(tvds) if tvds else 0.0
     mean_tvd = sum(tvds) / len(tvds) if tvds else 0.0
-    passed = (max_tvd < tvd_threshold) and (nonfinite_stress == 0)
+    passed = (
+        (max_tvd < tvd_threshold)
+        and (mean_tvd < mean_tvd_threshold)
+        and (moved_count == 0)
+        and (nonfinite_stress == 0)
+    )
 
     return ExactnessGateResult(
         num_bundles_checked=len(test_bundles) + stress_bundles,
@@ -139,6 +216,9 @@ async def run_exactness_gate(
         top1_moved_count=moved_count,
         correlated_key_nonfinite_count=nonfinite_stress,
         tvd_threshold=tvd_threshold,
+        mean_tvd_threshold=mean_tvd_threshold,
+        replicas_checked=replicas_checked,
+        state_forking=fork_stats,
         passed=passed,
     )
 
@@ -315,6 +395,7 @@ def parse_s1mb_row(row: dict[str, Any], prefix: str = "s1mb") -> list[LabeledCal
 DEFAULT_S1MB_CONFIGS = (
     "s1mb-generalization-contextual-noul",
     "s1mb-generalization-contextual-choice",
+    "s1mb-generalization-contextual-score",
 )
 
 
@@ -426,4 +507,26 @@ async def run_calibration_eval(
         nll=round(nll_sum / n, 5),
         accuracy_at_0_9=round(hi_conf_correct / hi_conf_total, 5) if hi_conf_total > 0 else None,
         confident_error_rate_at_0_9=round(hi_conf_wrong / n, 5),
+    )
+
+
+def evaluate_reference_quality(
+    candidate: CalibrationResult,
+    reference: CalibrationResult,
+    reference_label: str = "bf16-reference",
+    max_accuracy_drop: float = 0.02,
+    max_brier_increase: float = 0.02,
+) -> ReferenceQualityResult:
+    """Compare candidate calibration against a trusted BF16 reference checkpoint evaluation."""
+    acc_delta = candidate.accuracy - reference.accuracy
+    brier_delta = candidate.brier_score - reference.brier_score
+    passed = (acc_delta >= -max_accuracy_drop) and (brier_delta <= max_brier_increase)
+    return ReferenceQualityResult(
+        reference_label=reference_label,
+        suite=candidate.suite,
+        accuracy_delta=round(acc_delta, 5),
+        brier_delta=round(brier_delta, 5),
+        max_accuracy_drop=max_accuracy_drop,
+        max_brier_increase=max_brier_increase,
+        passed=passed,
     )

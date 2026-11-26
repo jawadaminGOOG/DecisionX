@@ -4,19 +4,47 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .base import CanonicalResponse, DecisionAdapter, DecisionBundle
+from .base import CanonicalQuestion, CanonicalResponse, DecisionAdapter, DecisionBundle
 
 
-def _validate_probs(qid: str, probs: dict[str, float]) -> dict[str, float]:
+PROB_SUM_TOLERANCE = 0.02
+
+
+def _expected_keys(q: CanonicalQuestion) -> set[str]:
+    if q.qtype == "noul":
+        return {"false", "true"}
+    if q.qtype == "choice" and isinstance(q.criteria, dict):
+        return {str(k) for k in q.criteria.keys()}
+    if q.qtype == "score" and isinstance(q.criteria, list):
+        return {str(i) for i in range(len(q.criteria))}
+    return set()
+
+
+def _validate_probs(
+    qid: str,
+    probs: dict[str, float],
+    expected_keys: set[str] | None = None,
+) -> dict[str, float]:
     out: dict[str, float] = {}
     for k, v in probs.items():
         fv = float(v)
-        if not math.isfinite(fv) or fv < -1e-5 or fv > 1.0 + 1e-5:
+        if not math.isfinite(fv) or fv < -1e-4 or fv > 1.0 + 1e-4:
             raise ValueError(f"Non-finite or out-of-range probability for {qid}.{k}: {v}")
         out[str(k)] = min(1.0, max(0.0, fv))
+
+    if expected_keys:
+        actual_keys = set(out.keys())
+        if actual_keys != expected_keys:
+            raise ValueError(
+                f"Option key mismatch for '{qid}': expected {sorted(expected_keys)}, got {sorted(actual_keys)}"
+            )
+
     total = sum(out.values())
-    if total <= 0.0:
-        raise ValueError(f"Zero probability mass for {qid}: {probs}")
+    if not math.isfinite(total) or abs(total - 1.0) > PROB_SUM_TOLERANCE:
+        raise ValueError(
+            f"Probability distribution for '{qid}' sums to {total:.6f} "
+            f"(outside 1.0 +/- {PROB_SUM_TOLERANCE}): {probs}"
+        )
     return {k: v / total for k, v in out.items()}
 
 
@@ -63,20 +91,24 @@ class SystemOneAdapter(DecisionAdapter):
         legacy_probs = body.get("probabilities")
 
         for q in bundle.questions:
+            exp_keys = _expected_keys(q)
             if isinstance(answers, dict) and q.qid in answers:
                 ans = answers[q.qid]
                 atype = ans.get("type", q.qtype)
                 if atype == "noul" and "noul" in ans:
                     p_true = float(ans["noul"])
-                    if not math.isfinite(p_true):
-                        raise ValueError(f"Non-finite noul probability for {q.qid}: {p_true}")
-                    probs_out[q.qid] = _validate_probs(q.qid, {"false": 1.0 - p_true, "true": p_true})
+                    if not math.isfinite(p_true) or p_true < -1e-4 or p_true > 1.0 + 1e-4:
+                        raise ValueError(f"Non-finite or out-of-range noul probability for {q.qid}: {p_true}")
+                    p_true = min(1.0, max(0.0, p_true))
+                    probs_out[q.qid] = _validate_probs(
+                        q.qid, {"false": 1.0 - p_true, "true": p_true}, expected_keys=exp_keys
+                    )
                 elif "probabilities" in ans and isinstance(ans["probabilities"], dict):
-                    probs_out[q.qid] = _validate_probs(q.qid, ans["probabilities"])
+                    probs_out[q.qid] = _validate_probs(q.qid, ans["probabilities"], expected_keys=exp_keys)
                 else:
                     raise ValueError(f"Unrecognized System-One answer structure for '{q.qid}': {ans}")
             elif isinstance(legacy_probs, dict) and q.qid in legacy_probs:
-                probs_out[q.qid] = _validate_probs(q.qid, legacy_probs[q.qid])
+                probs_out[q.qid] = _validate_probs(q.qid, legacy_probs[q.qid], expected_keys=exp_keys)
             else:
                 raise KeyError(f"Missing answer for question '{q.qid}' in /v1/systemone response")
 

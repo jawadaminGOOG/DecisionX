@@ -100,11 +100,29 @@ def test_sglang_decisions_adapter_roundtrip():
 
 
 def test_nonfinite_probability_rejected():
+    from decisionx.adapters.base import CanonicalQuestion, DecisionBundle
+
     adapter = SystemOneAdapter()
     bundle = generate_workload_bundles("W1", num_requests=1, seed=1)[0]
     bad = {"answers": {bundle.questions[0].qid: {"type": "noul", "noul": float("nan")}}}
     with pytest.raises(ValueError, match="Non-finite"):
         adapter.parse_response(bad, bundle)
+
+    choice_bundle = DecisionBundle(
+        bundle_id="b2",
+        context="x",
+        questions=[CanonicalQuestion("c1", "choice", "pick", criteria={"a": "A", "b": "B"})],
+    )
+    with pytest.raises(ValueError, match="sums to"):
+        adapter.parse_response(
+            {"answers": {"c1": {"type": "choice", "choice": "a", "probabilities": {"a": 0.9, "b": 0.9}, "confidence": 0.9}}},
+            choice_bundle,
+        )
+    with pytest.raises(ValueError, match="Option key mismatch"):
+        adapter.parse_response(
+            {"answers": {"c1": {"type": "choice", "choice": "a", "probabilities": {"a": 0.5, "wrong": 0.5}, "confidence": 0.5}}},
+            choice_bundle,
+        )
 
 
 def test_json_schema_generation():

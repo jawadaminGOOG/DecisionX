@@ -256,6 +256,7 @@ class PublicCorpusProvider:
         max_docs: int = 256,
     ) -> None:
         self.corpus_source = corpus_source
+        self.tokenizer_name = tokenizer_name
         self.paragraphs: list[str] = list(_BUILTIN_PUBLIC_PARAGRAPHS)
         self._encode: Callable[[str], list[int]] | None = None
         self._decode: Callable[[list[int]], str] | None = None
@@ -287,6 +288,11 @@ class PublicCorpusProvider:
                 except Exception:
                     self._encode = None
                     self._decode = None
+
+    @property
+    def exact_tokenization(self) -> bool:
+        """True if contexts are tokenized and sliced with an actual loaded tokenizer."""
+        return self._encode is not None and self._decode is not None
 
     @staticmethod
     def _load_hf_corpus(corpus_source: str, max_docs: int = 256) -> list[str]:

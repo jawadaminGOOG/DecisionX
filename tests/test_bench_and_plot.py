@@ -68,6 +68,13 @@ async def test_end_to_end_bench_and_plot(tmp_path: Path):
     loaded = load_results(results_dir)
     assert len(loaded) >= 6
     assert all(r.gates.all_hard_gates_pass for r in loaded)
+    assert ex.state_forking and ex.state_forking[0].measured_speedup > 0
+
+    # Verify disjoint seeds across all (workload, conc) points within each (tp, dp) sweep
+    tp1_seeds = [r.workload.seed for r in loaded if r.parallelism.tp == 1]
+    assert len(tp1_seeds) == 4 and len(set(tp1_seeds)) == 4
+    json_files = list(results_dir.glob("*.json"))
+    assert all("kev-27b" in f.name for f in json_files)
 
     out_dir = tmp_path / "plots"
     write_summary_csv(loaded, out_dir / "summary.csv")
@@ -76,5 +83,41 @@ async def test_end_to_end_bench_and_plot(tmp_path: Path):
 
     assert (out_dir / "summary.csv").exists()
     assert (out_dir / "CALIBRATION.md").exists()
+    assert "State-Forking Efficiency" in (out_dir / "CALIBRATION.md").read_text()
     assert len(charts) == 2  # light + dark for (kev-27b, bf16)
     assert all(p.stat().st_size > 10_000 for p in charts)
+
+
+async def test_skip_verify_cannot_bypass_hard_gates_and_open_loop_runs(tmp_path: Path):
+    adapter = SystemOneAdapter()
+    runner, url = await _start_timed_mock(delay_sec=0.002)
+    try:
+        # 1. Missing exactness gate (--skip-verify) MUST fail all_hard_gates_pass
+        unverified_dir = tmp_path / "unverified"
+        unv_res = await run_benchmark_sweep(
+            base_urls=[url],
+            adapter=adapter,
+            hardware=HardwareSpec(accelerator="nvidia-b200", physical_chips=1.0),
+            engine=EngineSpec(name="flide", version="0.1.21", adapter="systemone"),
+            model=ModelSpec(id="jaredpalmer/kev-27b", precision="bf16"),
+            parallelism=ParallelismSpec(tp=1, dp=1),
+            workloads=["W1"],
+            arrival_rates_rps=[80.0],
+            min_requests=8,
+            warmup_requests=1,
+            exactness_gate=None,
+            out_dir=unverified_dir,
+            export_raw_latencies=True,
+        )
+        assert len(unv_res) == 1
+        assert unv_res[0].workload.mode == "open_loop"
+        assert unv_res[0].workload.arrival_rate_rps == 80.0
+        assert unv_res[0].metrics.raw_latencies_ms is not None
+        assert len(unv_res[0].metrics.raw_latencies_ms) == 8
+        assert unv_res[0].gates.all_hard_gates_pass is False
+        assert unv_res[0].certification_tier == "experimental"
+        # Default load_results MUST exclude unverified artifacts
+        assert load_results(unverified_dir) == []
+        assert len(load_results(unverified_dir, include_failed_gates=True)) == 1
+    finally:
+        await runner.cleanup()

@@ -20,9 +20,9 @@ Modern serving engines accelerate these calls with **exact state forking**: enco
 - **Decision capability leaderboards (e.g., S1MB, JevBench, SO-Arena):** Measure task accuracy and calibration, not accelerator throughput per physical chip under steady-state load.
 
 ### What an Infrastructure Engineer Gets Out of DecisionX
-1. **Fair cross-hardware selection:** Sweeping each accelerator's valid parallelism layouts (`TP`, `DP`) and plotting the outer upper-left envelope reveals which chip and serving engine actually wins at any target latency—without forcing every platform onto one arbitrary sharding.
-2. **Actionable deployment recipe & fleet sizing:** Every knee point on the frontier corresponds to a concrete, saturated `(TP, DP, Precision)` configuration (`c = DP`, zero queueing), giving teams both the exact serving flags and the per-chip capacity needed to size production clusters.
-3. **Engine & compiler scoreboard:** Tracks whether new kernels, linear-attention solvers, or quantization paths genuinely expand a chip's frontier without degrading calibrated probabilities.
+1. **Fair cross-hardware selection:** Sweeping each accelerator's valid parallelism layouts (`TP`, `DP`) and load levels (`c` or Poisson arrival rate `λ`) and plotting the **empirical non-dominated Pareto envelope** reveals which chip and serving engine actually wins at any target latency—capturing both static replicas and continuous-batching engines fairly.
+2. **Actionable deployment recipe & fleet sizing:** Every point on the frontier corresponds to a concrete, verified `(TP, DP, Precision, Load)` configuration, giving teams both the exact serving flags and the per-chip capacity needed to size production clusters.
+3. **Engine & compiler scoreboard:** Tracks whether new kernels, linear-attention solvers, continuous batchers, or quantization paths genuinely expand a chip's frontier—and quantifies **State-Forking Efficiency** (measured speedup vs. theoretical token-work reduction)—without degrading calibrated probabilities.
 
 ---
 
@@ -44,11 +44,12 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 - **Performance payloads:** Deterministically sliced from a pinned, openly licensed public real-text corpus (e.g., FineWeb / Wikipedia snapshots, plus a built-in public-domain prose fallback for zero-download smoke tests) to exact token lengths with zero cross-request prefix reuse.
 - **Accuracy & calibration validation:** Never evaluated on synthetic prompts—validated strictly on labeled public suites (`hotchpotch/S1MB-english-v1`, Kev's public evaluation suite, and a built-in 10-case triage smoke check).
 
-### Primary Axes & Mandatory Integrity Gates
-- **Pareto Axes:** **p95 time to decision (ms, lower is better)** vs. **Decisions / sec / physical chip (higher is better)**, separated cleanly by precision (`BF16` vs. `FP8`).
-- **Gate 1 — Reliability:** `0` failed, timed-out, or non-finite responses across every concurrency point.
-- **Gate 2 — Same-Precision Branch-Isolation Exactness:** Bundled multi-question probabilities must match isolated single-question evaluation at the same precision with **`max TVD < 0.01`** (plus a correlated repeated-key stress test to catch linear-attention numerical instability).
-- **Gate 3 — Companion Calibration Table:** Publishes `Accuracy`, `Brier Score`, `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` per precision alongside the speed charts.
+### Primary Axes & Mandatory Certification Gates
+- **Pareto Axes:** **p95 time to decision (ms, lower is better)** vs. **Decisions / sec / physical chip (higher is better)**, separated cleanly by precision (`BF16` vs. `FP8`) and engine version.
+- **Serving Modes:** Supports both **Online (open-loop Poisson arrivals, `--arrival-rates`)** and **Offline / Saturation (closed-loop `--conc-list` with `--min-duration-sec` and `--trials`)**, using strictly disjoint seeds for warmup and every measured point to eliminate unintentional prefix-cache reuse.
+- **Gate 1 — Reliability & Wire Validity:** `0` failed, timed-out, non-finite, unnormalized, or key-mismatched responses across every operating point.
+- **Gate 2 — Non-Bypassable Branch-Isolation Exactness & State-Forking Efficiency:** Across all DP replicas, bundled multi-question probabilities must match isolated single-question evaluation at the same precision (**`max TVD < 0.02`**, **`mean TVD < 0.005`**, **`0` confident top-1 flips**, **`0` correlated-key stress failures**). Missing exactness (`--skip-verify`) automatically fails hard gates. Also reports measured **State-Forking Efficiency** vs. theoretical token-work reduction.
+- **Gate 3 — Companion Calibration & Trusted BF16 Reference Check:** Publishes `Accuracy`, `Brier Score`, `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` on labeled public suites (`hotchpotch/S1MB-english-v1` binary, choice, and ordinal score), with optional `--reference-calibration` gating against a trusted BF16 baseline.
 
 ---
 
