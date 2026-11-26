@@ -105,3 +105,44 @@ async def test_calibration_eval_perfect_mock():
         assert cal.confident_error_rate_at_0_9 == 0.0
     finally:
         await runner.cleanup()
+
+
+def test_parse_s1mb_row_noul_and_choice():
+    from decisionx.verify import parse_s1mb_row
+
+    row = {
+        "case_id": "contextual-noul-001",
+        "input": {
+            "state_json": '{"event":"Free communal singing","plan":"sing every line"}',
+            "decisions": [
+                {
+                    "id": "judgment",
+                    "type": "noul",
+                    "instructions_json": '"Classify attendance."',
+                    "criteria": [
+                        {"id": "false", "description_json": '"Not voiced."'},
+                        {"id": "true", "description_json": '"Voiced."'},
+                    ],
+                },
+                {
+                    "id": "meal",
+                    "type": "choice",
+                    "instructions_json": '"Pick meal."',
+                    "criteria": [
+                        {"id": "opt1", "description_json": '"Chicken"'},
+                        {"id": "opt2", "description_json": '"None until sunset"'},
+                    ],
+                },
+            ],
+        },
+        "targets": [
+            {"decision_id": "judgment", "ids": ["false", "true"], "probabilities": [0.0, 1.0]},
+            {"decision_id": "meal", "ids": ["opt1", "opt2"], "probabilities": [0.0, 1.0]},
+        ],
+    }
+    cases = parse_s1mb_row(row)
+    assert len(cases) == 2
+    assert cases[0].question.qtype == "noul"
+    assert cases[0].expected_label == "true"
+    assert cases[1].question.qtype == "choice"
+    assert cases[1].expected_label == "opt2"

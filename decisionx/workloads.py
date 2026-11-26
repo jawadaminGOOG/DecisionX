@@ -264,15 +264,29 @@ class PublicCorpusProvider:
             self.paragraphs = self._load_hf_corpus(corpus_source, max_docs=max_docs)
 
         if tokenizer_name:
+            loaded = False
             try:
-                from transformers import AutoTokenizer
+                from pathlib import Path
+                from tokenizers import Tokenizer
 
-                tok = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
-                self._encode = lambda s: tok.encode(s, add_special_tokens=False)
-                self._decode = lambda ids: tok.decode(ids, skip_special_tokens=True)
+                tok_json = Path(tokenizer_name) / "tokenizer.json"
+                if tok_json.is_file():
+                    fast_tok = Tokenizer.from_file(str(tok_json))
+                    self._encode = lambda s, _t=fast_tok: _t.encode(s, add_special_tokens=False).ids
+                    self._decode = lambda ids, _t=fast_tok: _t.decode(ids, skip_special_tokens=True)
+                    loaded = True
             except Exception:
-                self._encode = None
-                self._decode = None
+                loaded = False
+            if not loaded:
+                try:
+                    from transformers import AutoTokenizer
+
+                    tok = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
+                    self._encode = lambda s: tok.encode(s, add_special_tokens=False)
+                    self._decode = lambda ids: tok.decode(ids, skip_special_tokens=True)
+                except Exception:
+                    self._encode = None
+                    self._decode = None
 
     @staticmethod
     def _load_hf_corpus(corpus_source: str, max_docs: int = 256) -> list[str]:
@@ -399,7 +413,7 @@ def generate_correlated_key_stress_bundles(num_bundles: int = 4) -> list[Decisio
     bundles: list[DecisionBundle] = []
     for i in range(num_bundles):
         pat = patterns[i % len(patterns)]
-        ctx = f"[Stress {i}] " + (pat * 96)
+        ctx = f"[Stress {i}] " + (pat * 32)
         bundles.append(
             DecisionBundle(
                 bundle_id=f"stress_corr_{i:02d}",

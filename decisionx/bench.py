@@ -32,22 +32,22 @@ async def _run_concurrency_point(
     bundles: list[DecisionBundle],
     concurrency: int,
     warmup_requests: int = 2,
-    timeout_sec: float = 300.0,
+    timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
 ) -> PerformanceMetrics:
     connector = aiohttp.TCPConnector(limit=max(concurrency * 2, 64))
     async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
-        # Warmup pass (ensures XLA / CUDA graph caches are hot across every DP replica)
+        # Warmup pass in parallel across every DP replica (ensures XLA / CUDA graph caches compile concurrently)
         if warmup_requests > 0 and bundles:
-            warmup_tasks = []
-            for idx in range(max(warmup_requests, len(endpoints))):
+            async def _warm_one(idx: int) -> None:
                 url = endpoints[idx % len(endpoints)]
                 payload = adapter.build_payload(model=model, bundle=bundles[idx % len(bundles)])
-                warmup_tasks.append(session.post(url, json=payload, headers=headers))
-            for coro in warmup_tasks:
-                async with await coro as resp:
+                async with session.post(url, json=payload, headers=headers) as resp:
                     resp.raise_for_status()
                     await resp.json()
+
+            n_warm = max(warmup_requests, len(endpoints))
+            await asyncio.gather(*(_warm_one(i) for i in range(n_warm)))
 
         sem = asyncio.Semaphore(concurrency)
         latencies_ms: list[float] = []
@@ -117,7 +117,7 @@ async def run_benchmark_sweep(
     exactness_gate: ExactnessGateResult | None = None,
     calibration: CalibrationResult | None = None,
     out_dir: Path | None = None,
-    timeout_sec: float = 300.0,
+    timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
 ) -> list[DecisionXResult]:
     endpoints = [adapter.resolve_url(u) for u in base_urls]

@@ -52,6 +52,19 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 
 ---
 
+## Reference Results (`v0.1` — NVIDIA B200 vs. Cloud TPU v7x)
+
+The first live multi-hardware `DecisionX v0.1` integration run (`102` harvested artifacts across `OmniJev/Flide 0.1.21` on NVIDIA B200 and `TorchTPU` on Cloud TPU v7x) is published in [`results/v0.1-reference/`](results/v0.1-reference/README.md):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
+  <img alt="DecisionX Pareto Frontier — jaredpalmer/kev-27b (BF16)" src="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_light.png" width="100%">
+</picture>
+
+- **Cross-silicon calibration parity (`kev-27b`, BF16):** `Brier = 0.00014 / ECE = 0.0096` on NVIDIA B200 (`flide`) vs. `Brier = 0.00015 / ECE = 0.0097` on Cloud TPU v7x (`torchtpu-systemone`), with Gate 1 passing (`max TVD < 0.01`) on both platforms.
+- **Public `hotchpotch/S1MB-english-v1` (`n=100`):** `99.0%` accuracy (`Brier = 0.00944`, `0.0%` confident error rate @ `p>=0.9`) on `jaredpalmer/kev-27b`; `96.0%` accuracy on `OmniJev/OneJev1.6-4B`.
+- **Gate 1 catches live FP8 drift:** `flide --quantize fp8` increased B200 throughput by `+18–20%`, while Gate 1 automatically flagged `max TVD = 0.0361` (`> 0.01`) and excluded it from the verified BF16 frontier.
+
 ## Quick Start
 
 ```bash

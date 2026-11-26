@@ -238,13 +238,19 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                         label=f"{accel} · {eng}",
                         zorder=5,
                     )
-                    for kx, ky, kr in knees:
+                    knees_sorted = sorted(knees, key=lambda t: t[0])
+                    for k_idx, (kx, ky, kr) in enumerate(knees_sorted):
+                        # Offset labels away from rising Pareto segments to prevent line/text overlap
+                        if len(knees_sorted) > 1 and k_idx < len(knees_sorted) - 1:
+                            offset, ha = (6, -13), "left"
+                        else:
+                            offset, ha = (0, 9), "center"
                         ax.annotate(
                             f"TP={kr.parallelism.tp} DP={kr.parallelism.dp}",
                             (kx, ky),
                             textcoords="offset points",
-                            xytext=(0, 8),
-                            ha="center",
+                            xytext=offset,
+                            ha=ha,
                             fontsize=7.6,
                             fontweight="bold",
                             color=col,

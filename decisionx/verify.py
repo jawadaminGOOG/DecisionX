@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -66,7 +67,7 @@ async def run_exactness_gate(
     tvd_threshold: float = 0.01,
     seed: int = 42,
     corpus: PublicCorpusProvider | None = None,
-    timeout_sec: float = 300.0,
+    timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
 ) -> ExactnessGateResult:
     """Gate 1: Compare bundled multi-question calls against isolated single-question calls at the same precision."""
@@ -85,7 +86,8 @@ async def run_exactness_gate(
     nonfinite_stress = 0
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
-        for bundle in test_bundles:
+        for b_idx, bundle in enumerate(test_bundles, 1):
+            t_b = asyncio.get_running_loop().time()
             bundled_probs = await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)
             for q in bundle.questions:
                 iso_bundle = DecisionBundle(
@@ -101,6 +103,12 @@ async def run_exactness_gate(
                 max_diff = max(max_diff, max_abs_diff(p_ref, p_bun))
                 if top1_moved(p_ref, p_bun):
                     moved_count += 1
+            dt_b = asyncio.get_running_loop().time() - t_b
+            print(
+                f"  [Gate 1] {b_idx}/{len(test_bundles)} {bundle.bundle_id} ({len(bundle.questions)}Q) "
+                f"in {dt_b:.1f}s (max_tvd={max(tvds):.6f})",
+                flush=True,
+            )
 
         # Correlated repeated-key stability check (catches GDN/linear-attention numerical blowups)
         for sbundle in generate_correlated_key_stress_bundles(num_bundles=stress_bundles):
@@ -208,49 +216,143 @@ BUILTIN_TRIAGE_CALIBRATION: tuple[LabeledCalibrationCase, ...] = (
 )
 
 
+def _parse_json_or_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        s = val.strip()
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, str):
+                    return parsed
+                return json.dumps(parsed, ensure_ascii=False)
+            except Exception:
+                return s
+        return s
+    return json.dumps(val, ensure_ascii=False)
+
+
+def parse_s1mb_row(row: dict[str, Any], prefix: str = "s1mb") -> list[LabeledCalibrationCase]:
+    """Parse one row from Hugging Face `hotchpotch/S1MB-english-v1` into LabeledCalibrationCase(s)."""
+    cases: list[LabeledCalibrationCase] = []
+    inp = row.get("input") or {}
+    targets = row.get("targets") or []
+    target_by_id = {t.get("decision_id"): t for t in targets if isinstance(t, dict) and t.get("decision_id")}
+
+    state = _parse_json_or_str(inp.get("state_json") or row.get("state") or row.get("context") or "").strip()
+    if not state:
+        return cases
+
+    decisions = inp.get("decisions") or []
+    case_base = str(row.get("case_id") or prefix)
+    for d_idx, dec in enumerate(decisions):
+        if not isinstance(dec, dict):
+            continue
+        did = str(dec.get("id") or f"d{d_idx}")
+        qtype = str(dec.get("type") or "").lower()
+        instr = _parse_json_or_str(dec.get("instructions_json") or dec.get("instructions") or "").strip()
+        tgt = target_by_id.get(did)
+        if not instr or not tgt:
+            continue
+        ids = tgt.get("ids") or []
+        probs = tgt.get("probabilities") or []
+        if not ids or len(ids) != len(probs):
+            continue
+        best_idx = max(range(len(probs)), key=lambda i: float(probs[i]))
+        expected = str(ids[best_idx])
+
+        raw_criteria = dec.get("criteria") or []
+        if qtype == "noul":
+            crit_dict: dict[str, str] = {}
+            for item in raw_criteria:
+                if isinstance(item, dict) and item.get("id") in ("true", "false"):
+                    desc = _parse_json_or_str(item.get("description_json") or item.get("description"))
+                    if desc:
+                        crit_dict[str(item["id"])] = desc
+            exp = "true" if expected.lower() in ("true", "yes", "1") else "false"
+            cases.append(
+                LabeledCalibrationCase(
+                    f"{case_base}_{did}",
+                    state,
+                    CanonicalQuestion("q", "noul", instr, criteria=crit_dict or None),
+                    exp,
+                )
+            )
+        elif qtype == "choice":
+            crit_dict = {}
+            for item in raw_criteria:
+                if isinstance(item, dict) and item.get("id") is not None:
+                    desc = _parse_json_or_str(item.get("description_json") or item.get("description"))
+                    crit_dict[str(item["id"])] = desc or str(item["id"])
+            if crit_dict and expected in crit_dict:
+                cases.append(
+                    LabeledCalibrationCase(
+                        f"{case_base}_{did}",
+                        state,
+                        CanonicalQuestion("q", "choice", instr, criteria=crit_dict),
+                        expected,
+                    )
+                )
+        elif qtype == "score":
+            crit_list = [
+                _parse_json_or_str(item.get("description_json") or item.get("description") or item.get("id"))
+                for item in raw_criteria
+                if isinstance(item, dict)
+            ]
+            if crit_list and expected in {str(i) for i in range(len(crit_list))}:
+                cases.append(
+                    LabeledCalibrationCase(
+                        f"{case_base}_{did}",
+                        state,
+                        CanonicalQuestion("q", "score", instr, criteria=crit_list),
+                        expected,
+                    )
+                )
+    return cases
+
+
+DEFAULT_S1MB_CONFIGS = (
+    "s1mb-generalization-contextual-noul",
+    "s1mb-generalization-contextual-choice",
+)
+
+
 def load_calibration_cases(suite: str = "builtin-triage-10", limit: int = 100) -> list[LabeledCalibrationCase]:
     """Load labeled calibration cases from built-in suite or Hugging Face S1MB."""
     if suite == "builtin-triage-10":
         return list(BUILTIN_TRIAGE_CALIBRATION[:limit])
 
-    if suite in ("s1mb", "hotchpotch/S1MB-english-v1"):
+    if suite == "s1mb" or suite.startswith("hotchpotch/S1MB-english-v1"):
         from datasets import load_dataset
 
-        ds = load_dataset("hotchpotch/S1MB-english-v1", split="test")
+        if ":" in suite:
+            _, cfg_part = suite.split(":", 1)
+            configs = tuple(c.strip() for c in cfg_part.split(",") if c.strip())
+        else:
+            configs = DEFAULT_S1MB_CONFIGS
+
         cases: list[LabeledCalibrationCase] = []
-        for idx, row in enumerate(ds):
-            if len(cases) >= limit:
-                break
-            qtype = str(row.get("question_type") or row.get("type") or "").lower()
-            state = str(row.get("state") or row.get("context") or row.get("input") or "").strip()
-            instr = str(row.get("instructions") or row.get("question") or "").strip()
-            label = str(row.get("answer") or row.get("label") or "").strip()
-            if not state or not instr or not label:
-                continue
-            if qtype in ("noul", "binary", "yes_no", "predicate"):
-                exp = "true" if label.lower() in ("true", "yes", "1") else "false"
-                cases.append(
-                    LabeledCalibrationCase(
-                        f"s1mb_{idx:04d}",
-                        state,
-                        CanonicalQuestion("q", "noul", instr),
-                        exp,
-                    )
-                )
-            elif qtype == "choice" and isinstance(row.get("criteria"), dict):
-                cases.append(
-                    LabeledCalibrationCase(
-                        f"s1mb_{idx:04d}",
-                        state,
-                        CanonicalQuestion("q", "choice", instr, criteria=row["criteria"]),
-                        label,
-                    )
-                )
+        per_cfg = max(1, (limit + len(configs) - 1) // len(configs))
+        for cfg in configs:
+            ds = load_dataset("hotchpotch/S1MB-english-v1", cfg, split="test")
+            added = 0
+            for idx, row in enumerate(ds):
+                if len(cases) >= limit or added >= per_cfg:
+                    break
+                for c in parse_s1mb_row(row, prefix=f"{cfg}_{idx:04d}"):
+                    cases.append(c)
+                    added += 1
+                    if len(cases) >= limit or added >= per_cfg:
+                        break
         if not cases:
             raise RuntimeError(f"Could not parse any labeled cases from suite '{suite}'")
-        return cases
+        return cases[:limit]
 
-    raise ValueError(f"Unsupported calibration suite '{suite}'. Supported: builtin-triage-10, hotchpotch/S1MB-english-v1")
+    raise ValueError(
+        f"Unsupported calibration suite '{suite}'. Supported: builtin-triage-10, "
+        "hotchpotch/S1MB-english-v1[:config1,config2]"
+    )
 
 
 async def run_calibration_eval(
@@ -259,7 +361,7 @@ async def run_calibration_eval(
     model: str,
     suite: str = "builtin-triage-10",
     limit: int = 100,
-    timeout_sec: float = 300.0,
+    timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
 ) -> CalibrationResult:
     """Gate 2: Evaluate Accuracy, Brier score, ECE, NLL, and confident error rate on labeled public cases."""
