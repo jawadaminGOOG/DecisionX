@@ -213,7 +213,18 @@ def _pareto_envelope(points: list[tuple[float, float, DecisionXResult]]) -> list
 
 
 def _point_label(r: DecisionXResult) -> str:
-    par = f"TP={r.parallelism.tp}" if r.parallelism.dp == 1 else f"TP={r.parallelism.tp} DP={r.parallelism.dp}"
+    if (
+        r.parallelism.tp == 1
+        and r.parallelism.dp > 1
+        and r.hardware.physical_chips > 0
+        and round(r.parallelism.dp / r.hardware.physical_chips) >= 2
+    ):
+        per_chip = int(round(r.parallelism.dp / r.hardware.physical_chips))
+        par = f"TP=1 ({per_chip}xDP/chip)"
+    elif r.parallelism.dp == 1:
+        par = f"TP={r.parallelism.tp}"
+    else:
+        par = f"TP={r.parallelism.tp} DP={r.parallelism.dp}"
     if r.workload.mode == "open_loop" and r.workload.arrival_rate_rps is not None:
         return f"{par} λ={r.workload.arrival_rate_rps:g}"
     return f"{par} c={r.workload.concurrency}"
@@ -266,6 +277,28 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                 for r in wrows:
                     by_stack[(r.hardware.accelerator, r.engine.name, r.engine.version)].append(r)
 
+                panel_xspan = max((p.metrics.latency_p95_ms for p in wrows), default=1.0) * 1.12
+                panel_yspan = max((p.metrics.decisions_per_sec_per_chip for p in wrows), default=1.0) * 1.25
+                placed_boxes: list[tuple[float, float, float, float]] = []
+
+                def _text_box(nx: float, ny: float, text: str, ox: float, oy: float, ha: str) -> tuple[float, float, float, float]:
+                    # Approximate normalized bounding box in axes coordinates (subplot ~420pt x 310pt)
+                    w = len(text) * 0.0145 + 0.02
+                    h = 0.055
+                    cx = nx + ox / 420.0
+                    cy = ny + oy / 310.0
+                    if ha == "left":
+                        x0, x1 = cx, cx + w
+                    elif ha == "right":
+                        x0, x1 = cx - w, cx
+                    else:
+                        x0, x1 = cx - w / 2.0, cx + w / 2.0
+                    y0, y1 = (cy, cy + h) if oy >= 0 else (cy - h, cy)
+                    return (x0, y0, x1, y1)
+
+                def _overlaps(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> bool:
+                    return not (b1[2] < b2[0] or b2[2] < b1[0] or b1[3] < b2[1] or b2[3] < b1[1])
+
                 for s_idx, ((accel, eng, ver), srows) in enumerate(sorted(by_stack.items())):
                     col = PALETTE[s_idx % len(PALETTE)]
                     mk = MARKERS[s_idx % len(MARKERS)]
@@ -301,6 +334,8 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                         zorder=4,
                     )
                     lbl = f"{accel} · {eng}" if ver == "unknown" else f"{accel} · {eng} ({ver})"
+                    if not all(r.gates.all_hard_gates_pass for r in srows):
+                        lbl += " [Gate 1: >0.02 TVD]"
                     ax.scatter(
                         [t[0] for t in env],
                         [t[1] for t in env],
@@ -314,7 +349,6 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                     )
 
                     # Label key frontier points: lowest latency, true empirical elbow (max chord distance), and peak throughput
-                    panel_xspan = max((p.metrics.latency_p95_ms for p in wrows), default=1.0)
                     cand_indices: list[int] = [0]
                     if len(env) >= 3:
                         # Find empirical elbow (max normalized perpendicular distance above chord from env[0] to env[-1])
@@ -333,34 +367,59 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                     if len(env) >= 2:
                         cand_indices.append(len(env) - 1)
 
+                    # If lowest-latency and peak-throughput points are nearly identical in x & y (flat frontier), keep peak label only
+                    if len(cand_indices) >= 2:
+                        lx, ly, _ = env[cand_indices[0]]
+                        rx, ry, _ = env[cand_indices[-1]]
+                        if abs(rx - lx) < 0.14 * panel_xspan and abs(ry - ly) < 0.08 * panel_yspan:
+                            cand_indices = [cand_indices[-1]]
+
                     placed_x: list[float] = []
                     for pos_i, e_idx in enumerate(cand_indices):
                         kx, ky, kr = env[e_idx]
-                        # Suppress label if too close horizontally to an already-placed label (except leftmost & peak)
+                        # Suppress elbow label if too close horizontally to an already-placed label on same curve
                         if pos_i > 0 and pos_i < len(cand_indices) - 1:
-                            if any(abs(kx - px) < 0.16 * panel_xspan for px in placed_x):
+                            if any(abs(kx - px) < 0.18 * panel_xspan for px in placed_x):
                                 continue
                         if pos_i == len(cand_indices) - 1 and len(placed_x) > 0:
-                            if abs(kx - placed_x[-1]) < 0.14 * panel_xspan and len(cand_indices) > 2:
+                            if abs(kx - placed_x[-1]) < 0.12 * panel_xspan and abs(ky - env[cand_indices[0]][1]) < 0.08 * panel_yspan:
                                 continue
+                        txt = _point_label(kr)
+                        nx_p, ny_p = kx / max(panel_xspan, 1e-6), ky / max(panel_yspan, 1e-6)
+
+                        # Build preferred (offset, ha) candidates based on position along frontier
                         if pos_i == 0 and len(cand_indices) > 1:
-                            offset, ha = (6, -14), "left"
+                            prefs = [((6, -14), "left"), ((6, 10), "left"), ((8, -24), "left"), ((6, 20), "left")]
                         elif pos_i == len(cand_indices) - 1:
-                            offset, ha = (-4, 9), "right"
+                            # Keep right-edge labels inside plot; allow left-align if anchor is near left side
+                            if nx_p < 0.25:
+                                prefs = [((4, 10), "left"), ((4, -15), "left"), ((4, 22), "left"), ((4, -26), "left")]
+                            else:
+                                prefs = [((-4, 10), "right"), ((-4, -15), "right"), ((0, 10), "center"), ((-4, 22), "right"), ((-4, -26), "right")]
                         else:
-                            offset, ha = (0, 9), "center"
+                            prefs = [((0, 10), "center"), ((0, -15), "center"), ((6, 10), "left"), ((-6, -15), "right")]
+
+                        chosen_off, chosen_ha = prefs[0]
+                        chosen_box = _text_box(nx_p, ny_p, txt, chosen_off[0], chosen_off[1], chosen_ha)
+                        for cand_off, cand_ha in prefs:
+                            cbox = _text_box(nx_p, ny_p, txt, cand_off[0], cand_off[1], cand_ha)
+                            if cbox[0] >= -0.02 and cbox[2] <= 1.02 and not any(_overlaps(cbox, pb) for pb in placed_boxes):
+                                chosen_off, chosen_ha, chosen_box = cand_off, cand_ha, cbox
+                                break
+
                         ax.annotate(
-                            _point_label(kr),
+                            txt,
                             (kx, ky),
                             textcoords="offset points",
-                            xytext=offset,
-                            ha=ha,
+                            xytext=chosen_off,
+                            ha=chosen_ha,
                             fontsize=7.3,
                             fontweight="bold",
                             color=col,
                             zorder=6,
                         )
                         placed_x.append(kx)
+                        placed_boxes.append(chosen_box)
 
                 _, ymax = ax.get_ylim()
                 _, xmax = ax.get_xlim()
@@ -379,10 +438,16 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                 color=fg,
                 y=0.98,
             )
+            all_verified = all(r.gates.all_hard_gates_pass for r in mrows)
+            subtitle = (
+                "Higher & Further Left = Better  ·  Non-Dominated Frontier Across All (TP, DP, c)  ·  0 Failed Requests  ·  Exactness Gate Verified"
+                if all_verified
+                else "Higher & Further Left = Better  ·  Non-Dominated Frontier Across All (TP, DP, c)  ·  0 Failed Requests  ·  Experimental Track (See Legend)"
+            )
             fig.text(
                 0.5,
                 0.925,
-                "Higher & Further Left = Better  ·  Non-Dominated Frontier Across All (TP, DP, c)  ·  0 Failed Requests  ·  Exactness Gate Verified",
+                subtitle,
                 ha="center",
                 fontsize=8.6,
                 color=sub_fg,

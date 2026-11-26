@@ -53,18 +53,29 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 
 ---
 
-## Reference Results (`v0.1` — NVIDIA B200 vs. Cloud TPU v7x)
+## Reference Results (`v0.1` — Cloud TPU v7x vs. NVIDIA B200, `Flide` vs. `vLLM`)
 
-The first live multi-hardware `DecisionX v0.1` integration run (`102` harvested artifacts across `OmniJev/Flide 0.1.21` on NVIDIA B200 and `TorchTPU` on Cloud TPU v7x) is published in [`results/v0.1-reference/`](results/v0.1-reference/README.md):
+Live multi-hardware, multi-engine `DecisionX v0.1` integration results (`210` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) on Cloud TPU v7x) are published in [`results/v0.1-reference/`](results/v0.1-reference/README.md):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
   <img alt="DecisionX Pareto Frontier — jaredpalmer/kev-27b (BF16)" src="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_light.png" width="100%">
 </picture>
 
-- **Cross-silicon calibration parity (`kev-27b`, BF16):** `Brier = 0.00014 / ECE = 0.0096` on NVIDIA B200 (`flide`) vs. `Brier = 0.00015 / ECE = 0.0097` on Cloud TPU v7x (`torchtpu-systemone`), with Gate 1 passing (`max TVD < 0.01`) on both platforms.
-- **Public `hotchpotch/S1MB-english-v1` (`n=100`):** `99.0%` accuracy (`Brier = 0.00944`, `0.0%` confident error rate @ `p>=0.9`) on `jaredpalmer/kev-27b`; `96.0%` accuracy on `OmniJev/OneJev1.6-4B`.
-- **Gate 1 catches live FP8 drift:** `flide --quantize fp8` increased B200 throughput by `+18–20%`, while Gate 1 automatically flagged `max TVD = 0.0361` (`> 0.01`) and excluded it from the verified BF16 frontier.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_OmniJev_OneJev1_6-4B_bf16_dark.png">
+  <img alt="DecisionX Pareto Frontier — OmniJev/OneJev1.6-4B (BF16)" src="./results/v0.1-reference/charts/decisionx_OmniJev_OneJev1_6-4B_bf16_light.png" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_Qwen_Qwen3_5-27B_bf16_dark.png">
+  <img alt="DecisionX Engine Comparison — Qwen/Qwen3.5-27B (BF16): Flide vs. vLLM 0.34.0" src="./results/v0.1-reference/charts/decisionx_Qwen_Qwen3_5-27B_bf16_light.png" width="100%">
+</picture>
+
+- **Cross-silicon `S1MB` (`n=100`) calibration parity:** `jaredpalmer/kev-27b` (BF16) scores **`99.0%` accuracy / `0.0231` Brier** on Cloud TPU v7x (`flide-torchtpu`) vs. **`99.0%` accuracy / `0.0230` Brier** on NVIDIA B200 (`flide 0.1.22`); `OmniJev/OneJev1.6-4B` (BF16) scores **`91.0%` / `0.1172` Brier** on TPU v7x vs. **`91.0%` / `0.1179` Brier** on B200 — with Gate 1 passing (`max TVD = 0.0063–0.0128`) on both accelerators.
+- **Long-context W3 (16k/20Q) parity & state-forking efficiency:** Cloud TPU v7x (`flide-torchtpu`) reaches **`84–87%` of NVIDIA B200 per-chip throughput on W3** (`20.4` vs `24.2` dec/s/chip on `kev-27b`; `89.6` vs `103.2` on `OneJev1.6-4B`), achieving **`16.3x–18.1x`** measured state-forking speedup over isolated `Q=1` evaluation (`93–104%` of theoretical token-work reduction).
+- **Real upstream `vLLM 0.34.0` baseline (`Qwen/Qwen3.5-27B`, `/v1/systemone`, APC ON):** On NVIDIA B200, `Flide 0.1.22` beats `vLLM 0.34.0` by **`1.67x`** (W1), **`3.11x`** (W2), and **`1.56x`** (W3); on W2 and W3, Cloud TPU v7x (`flide-torchtpu`) beats B200 `vLLM 0.34.0` per chip by **`1.86x`** (`38.7` vs `20.8` d/s/c) and **`1.37x`** (`20.3` vs `14.8` d/s/c). On Cloud TPU v7x, `vllm-torchtpu 0.33.0` currently returns HTTP 500 (`No logprobs available for item 0`) on `/v1/systemone`.
+- **Gate 1 catches live FP8 drift identically across accelerators:** Dynamic per-token FP8 (`--quantize fp8`) triggered Gate 1 on both TPU v7x (`max TVD = 0.0277`) and B200 (`max TVD = 0.0321–0.0401`) and was automatically excluded from certified BF16 frontiers.
 
 ## Quick Start
 

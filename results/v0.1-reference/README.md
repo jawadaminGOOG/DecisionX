@@ -1,47 +1,72 @@
-# DecisionX v0.1 Reference Results — NVIDIA B200 vs. Cloud TPU v7x
+# DecisionX v0.1 Reference Results — Cloud TPU v7x vs. NVIDIA B200 (`Flide` & `vLLM`)
 
-> **Reference Integration Run (`decisionx/v0.1` · RFC v0.5 Empirical Pareto):** All numbers below were produced end-to-end by the `decisionx` CLI against live serving endpoints using identical public prose workloads (`0%` cross-request prefix reuse, exact model tokenization). Every point plotted on the primary empirical Pareto frontier strictly passes the v0.5 BF16-calibrated hard gates (**`0` failed requests**, **`max TVD < 0.02`**, **`mean TVD < 0.005`**, **`0` confident top-1 flips**, and **`0` correlated-key stress failures**).
+> **Reference Integration Run (`decisionx/v0.1` · RFC v0.5 Empirical Pareto):** All numbers below were produced end-to-end by the `decisionx` CLI against live serving endpoints using identical public prose workloads (`0%` cross-request prefix reuse, exact model tokenization, strictly disjoint warmup vs. measurement datasets).
+>
+> - **Dedicated System-One Decision Models (`jaredpalmer/kev-27b`, `OmniJev/OneJev1.6-4B`):** `159` verified BF16 operating points passing every hard gate (`0` failed requests, `max TVD < 0.02`, `mean TVD < 0.005`, `0` confident top-1 flips, `0` correlated-key stress failures).
+> - **Cross-Engine `/v1/systemone` Comparison (`Qwen/Qwen3.5-27B`):** `51` operating points comparing `Flide 0.1.22` (B200), `flide-torchtpu 0.1.0` (TPU v7x), and `vLLM 0.34.0` (B200, Automatic Prefix Caching ON) on the exact same checkpoint and `/v1/systemone` protocol.
 
-## 1. Verified BF16 Empirical Pareto Frontier (`jaredpalmer/kev-27b`)
+---
+
+## 1. Verified BF16 Empirical Pareto Frontier — `jaredpalmer/kev-27b`
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
   <img alt="DecisionX Empirical Pareto Frontier — jaredpalmer/kev-27b (BF16)" src="./charts/decisionx_jaredpalmer_kev-27b_bf16_light.png" width="100%">
 </picture>
 
-## 2. Verified BF16 Empirical Pareto Frontier (`OmniJev/OneJev1.6-4B`)
+## 2. Verified BF16 Empirical Pareto Frontier — `OmniJev/OneJev1.6-4B`
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_OmniJev_OneJev1_6-4B_bf16_dark.png">
   <img alt="DecisionX Empirical Pareto Frontier — OmniJev/OneJev1.6-4B (BF16)" src="./charts/decisionx_OmniJev_OneJev1_6-4B_bf16_light.png" width="100%">
 </picture>
 
-## 3. Complete Gate 1 Exactness & Gate 2 Calibration Breakdown
+## 3. Cross-Engine `/v1/systemone` Comparison — `Qwen/Qwen3.5-27B` (`Flide` vs. `vLLM 0.34.0`)
 
-### Per-Configuration Exactness & Calibration Summary
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_Qwen_Qwen3_5-27B_bf16_dark.png">
+  <img alt="DecisionX Engine Comparison — Qwen/Qwen3.5-27B (BF16)" src="./charts/decisionx_Qwen_Qwen3_5-27B_bf16_light.png" width="100%">
+</picture>
 
-| Model | Precision | Accelerator | Engine | Config | Max / Mean TVD | Top-1 Flips | Gate 1 (`<0.02 / <0.005`) | Built-in Triage (`n=10`) | S1MB (`n=100`) |
-| :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `OmniJev/OneJev1.6-4B` | `bf16` | `nvidia-b200` | `flide 0.1.21` | `TP=1 DP=1` | `0.00678 / 0.00156` | `0` | **PASS** | `100%` (Brier `0.00117`) | `96.0%` (Brier `0.03425`, `0%` ConfErr) |
-| `jaredpalmer/kev-27b` | `bf16` | `nvidia-b200` | `flide 0.1.21` | `TP=1 DP=1` | `0.00718 / 0.00125` | `0` | **PASS** | `100%` (Brier `0.00014`) | `99.0%` (Brier `0.00944`, `0%` ConfErr) |
-| `jaredpalmer/kev-27b` | `bf16` | `nvidia-b200` | `flide 0.1.21` | `TP=2 DP=1` | `0.00616 / 0.00140` | `0` | **PASS** | `100%` (Brier `0.00014`) | — |
-| `jaredpalmer/kev-27b` | `bf16` | `nvidia-b200` | `flide 0.1.21` | `TP=4 DP=1` | `0.01333 / 0.00229` | `0` | **PASS** | `100%` (Brier `0.00015`) | — |
-| `jaredpalmer/kev-27b` | `bf16` | `tpu-v7x` | `torchtpu-systemone` | `TP=1 DP=8` | `0.01330 / 0.00216` | `0` | **PASS** | `100%` (Brier `0.00014`) | — |
-| `jaredpalmer/kev-27b` | `bf16` | `tpu-v7x` | `torchtpu-systemone` | `TP=2 DP=1` | `0.00820 / 0.00200` | `0` | **PASS** | `100%` (Brier `0.00015`) | — |
-| `jaredpalmer/kev-27b` | `bf16` | `tpu-v7x` | `torchtpu-systemone` | `TP=4 DP=1` | `0.02356` (stress) | `0` | **FAIL** | `100%` (Brier `0.00014`) | — |
-| `jaredpalmer/kev-27b` | `fp8` | `nvidia-b200` | `flide 0.1.21` | `TP=1 DP=1` | `0.03610 / 0.00529` | `0` | **FAIL** | `100%` (Brier `0.00014`) | `99.0%` (Brier `0.00944`, `0%` ConfErr) |
+> **Note on `vllm-torchtpu 0.33.0` on Cloud TPU v7x:** We also attempted to run `vllm serve Qwen/Qwen3.5-27B` (`TP=2 DP=4`, APC ON) on Cloud TPU v7x (`vllm-torchtpu 0.33.0`), which includes the `vllm.entrypoints.openai.decisions` router. Both default (`--async-scheduling`) and synchronous (`--no-async-scheduling --max-logprobs 50`) invocations returned HTTP 500 (`No logprobs available for item 0`) on `POST /v1/systemone`, leaving `flide-torchtpu` as the only verified `/v1/systemone` serving backend on TPU v7x today.
 
-See [CALIBRATION.md](./CALIBRATION.md) and [summary.csv](./summary.csv) for full per-point data (`81` verified operating points plotted; `18` FP8 points excluded by Gate 1).
+---
 
-## 4. Key Empirical Takeaways
+## 4. Per-Chip Throughput, Latency, Exactness & `S1MB` Summary
 
-1. **Dynamic batching shifts the empirical frontier well past `c = DP`:** On 1× NVIDIA B200 (`flide 0.1.21`, `DP=1`), continuous cross-request batching lifted throughput by **+36% on `kev-27b`** (`63.6 → 86.4 dec/s/chip` on `W1`) and **+62% on `OneJev1.6-4B`** (`247.8 → 401.4 dec/s/chip`), validating DecisionX v0.5's empirical non-dominated Pareto extraction across all `(TP, DP, c)` points.
-2. **Cross-silicon numerical parity:** `jaredpalmer/kev-27b` (BF16) produces near-identical calibration across completely different hardware and serving engines — `Brier = 0.00014 / ECE = 0.0096` on both NVIDIA B200 (`flide`) and Cloud TPU v7x (`torchtpu-systemone`), with matching `~0.0013–0.0023` mean TVD across all BF16 configs.
-3. **Gate 1 catches live FP8 drift automatically:** Dynamic per-token FP8 (`flide --quantize fp8`, 1× B200) boosted throughput by **+18–20%** (`103.7` vs. `86.4 dec/s/chip` on `W1`, `82.8` vs. `69.9` on `W2`), while Gate 1 automatically caught **`max TVD = 0.0361 / mean TVD = 0.0053`** and excluded it from the verified frontier.
-4. **Serving-engine maturity gap on TPU v7x:** On NVIDIA B200, these numbers reflect upstream `OmniJev/Flide 0.1.21` (fused CUDA state-forking + packed continuous batching). On Cloud TPU v7x, these numbers reflect a standalone pure-PyTorch reference server (`torchtpu-systemone`: lockstep `batch=1` per TensorCore, no cross-request continuous batching, unrolled Python GDN chunk loop causing `W3` 16k to exceed cold compile limits). Bringing a native TorchTPU + Pallas GDN backend plugin directly into `Flide` (Wave 2) is the clearest path to closing this serving-engine gap across all 27+ System-One model families.
+### Dedicated Decision Models (BF16 — All Gate 1 PASS)
 
-## 5. Reproducing These Runs
+| Model | Accelerator · Engine | Config (100% Chip Active) | W1 Peak / Min p50 | W2 Peak / Min p50 | W3 Peak / Min p50 | Max / Mean TVD | `S1MB` (`n=100`) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`jaredpalmer/kev-27b`** | `nvidia-b200` · `flide 0.1.22` | `TP=1/2/4` | `86.9` d/s/c (`78.4 ms`) | `70.2` d/s/c (`232.4 ms`) | `24.2` d/s/c (`854 ms`) | `0.0112 / 0.0015` (**PASS**) | **`99.0%`** (Brier `0.0230`) |
+| **`jaredpalmer/kev-27b`** | `tpu-v7x` · `flide-torchtpu 0.1.0` | `TP=1 (2xDP/chip)` + `TP=2/4` | `49.9` d/s/c (`122 ms` TP=4) | **`52.4`** d/s/c (`396 ms` TP=4) | **`20.4`** d/s/c (`1050 ms` TP=2) | `0.0077 / 0.0012` (**PASS**) | **`99.0%`** (Brier `0.0231`) |
+| **`OmniJev/OneJev1.6-4B`** | `nvidia-b200` · `flide 0.1.22` | `TP=1` | `405.1` d/s/c (`20.1 ms`) | `323.6` d/s/c (`63.0 ms`) | `103.2` d/s/c (`193.2 ms`) | `0.0085 / 0.0012` (**PASS**) | **`91.0%`** (Brier `0.1179`) |
+| **`OmniJev/OneJev1.6-4B`** | `tpu-v7x` · `flide-torchtpu 0.1.0` | `TP=1 (2xDP/chip)` + `TP=2` | `165.2` d/s/c (`40.8 ms` TP=2) | **`221.6`** d/s/c (`108.8 ms` TP=2) | **`89.6`** d/s/c (`276.8 ms` TP=2) | `0.0063 / 0.0012` (**PASS**) | **`91.0%`** (Brier `0.1172`) |
+
+### Cross-Engine `/v1/systemone` Comparison (`Qwen/Qwen3.5-27B`, BF16)
+
+| Accelerator · Engine | W1 Peak / Min p50 | W2 Peak / Min p50 | W3 Peak / Min p50 | W3 State-Forking Speedup | Built-in Triage (`n=10`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `nvidia-b200` · `flide 0.1.22` (`next_token`) | **`80.7`** d/s/c (`78.6 ms`) | **`64.8`** d/s/c (`245.6 ms`) | **`23.0`** d/s/c (`875 ms`) | **`18.25x`** (`104.7%` eff) | `100%` (Brier `0.00001`) |
+| `tpu-v7x` · `flide-torchtpu 0.1.0` (`next_token`, `2xDP/chip`) | `42.4` d/s/c (`276.4 ms`) | **`38.7`** d/s/c (`786.0 ms`) | **`20.3`** d/s/c (`1979 ms`) | **`17.99x`** (`103.2%` eff) | `100%` (Brier `0.00001`) |
+| `nvidia-b200` · `vllm 0.34.0` (APC ON) | `48.5` d/s/c (`154.5 ms`) | `20.8` d/s/c (`839.5 ms`) | `14.8` d/s/c (`1889 ms`) | `1.13x` (`6.5%` eff) | `100%` (Brier `0.00001`) |
+
+See [CALIBRATION.md](./CALIBRATION.md) and [summary.csv](./summary.csv) for full per-point data (`210` total harvested operating points).
+
+---
+
+## 5. Key Empirical Takeaways
+
+1. **Exact state forking beats prefix-cached `vLLM 0.34.0` by up to `3.11x` on the same GPU — and TPU v7x `flide-torchtpu` beats B200 `vLLM 0.34.0` per chip on W2 (`1.86x`) and W3 (`1.37x`):** On `Qwen/Qwen3.5-27B`, `Flide 0.1.22` achieves **`18.25x`** W3 state-forking speedup (`104.7%` of theoretical token-work reduction) and `flide-torchtpu` achieves **`17.99x`** (`103.2%`), compared to `1.13x` on `vLLM 0.34.0` (APC ON).
+2. **TPU v7x reaches `84–87%` of NVIDIA B200 per-chip throughput on long-context W3 (16k/20Q):** Powered by `flide-torchtpu`'s custom `256x512` GQA-shared Pallas block-sparse fork-attention kernel (`9.53x` faster than `jax.lax.scan` at `T=8192`, `4.42x` at `T=20480`) and `vllm-torchtpu` Pallas GDN v3, TPU v7x delivers **`20.4` vs. `24.2` dec/s/chip** on `kev-27b` (`84%`) and **`89.6` vs. `103.2` dec/s/chip** on `OneJev1.6-4B` (`87%`, `100.4` vs `112.0` FP8 = `90%`).
+3. **Dual-TensorCore v7x Pareto trade-off (`TP=1 (2xDP/chip)` vs. `TP=2/4`):** Packing two replicas per physical TPU v7x chip (`TP=1 DP=8` across 4 chips, zero idle TensorCores) maximizes per-chip throughput (`+15%` over `TP=2` on W3), while `TP=2` / `TP=4` pools TensorCore bandwidth to cut p50 latency by `32–40%`.
+4. **Cross-silicon numerical parity (`S1MB n=100`):** `kev-27b` BF16 produces **`99.0%` acc / `0.0231` Brier** on TPU v7x vs. **`99.0%` acc / `0.0230` Brier** on B200; `OneJev1.6-4B` BF16 produces **`91.0%` acc / `0.1172` Brier** on TPU v7x vs. **`91.0%` acc / `0.1179` Brier** on B200.
+5. **Gate 1 catches live dynamic-FP8 drift identically on both accelerators:** On `OneJev1.6-4B` FP8, both TPU v7x (`max TVD = 0.0277`) and B200 (`max TVD = 0.0321`) exceed the `0.02` Gate 1 threshold and are automatically excluded from the certified BF16 frontier.
+
+---
+
+## 6. Reproducing These Runs
 
 - **NVIDIA B200 (`OmniJev/Flide`):** `OUT_DIR=./results/b200 ./tests/integration/run_gpu_b200.sh`
-- **Cloud TPU v7x (`TorchTPU`):** `SERVER_SCRIPT=/path/to/kev27b_tpu_server.py OUT_DIR=./results/tpu_v7x ./tests/integration/run_tpu_v7x.sh`
+- **Cloud TPU v7x (`Flide` + `flide-torchtpu`):** `OUT_DIR=./results/tpu_v7x ./tests/integration/run_tpu_v7x.sh`
 - **Plot:** `decisionx plot --input-dir ./results --out-dir ./report`

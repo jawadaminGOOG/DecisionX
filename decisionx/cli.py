@@ -9,7 +9,6 @@ from pathlib import Path
 
 from .adapters import ADAPTERS, get_adapter
 from .bench import run_benchmark_sweep
-from .plot import load_results, plot_pareto_charts, write_calibration_markdown, write_summary_csv
 from .schema import (
     CalibrationResult,
     DecisionXResult,
@@ -267,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all_ok else 2
 
     if args.command == "plot":
+        from .plot import load_results, plot_pareto_charts, write_calibration_markdown, write_summary_csv
+
         results = load_results(
             args.input_dir,
             include_failed_gates=args.include_failed_gates,
