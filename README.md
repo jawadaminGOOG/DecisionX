@@ -55,7 +55,7 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 
 ## Reference Results (`v0.1` — Cloud TPU v7x vs. NVIDIA B200, `Flide` vs. `vLLM`)
 
-Live multi-hardware, multi-engine `DecisionX v0.1` integration results (`210` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) on Cloud TPU v7x) are published in [`results/v0.1-reference/`](results/v0.1-reference/README.md):
+Live multi-hardware, multi-engine `DecisionX v0.1` integration results (`228` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) and `vllm-torchtpu 0.33.0` on Cloud TPU v7x) are published in [`results/v0.1-reference/`](results/v0.1-reference/README.md):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
@@ -74,7 +74,7 @@ Live multi-hardware, multi-engine `DecisionX v0.1` integration results (`210` ha
 
 - **Cross-silicon `S1MB` (`n=100`) calibration parity:** `jaredpalmer/kev-27b` (BF16) scores **`99.0%` accuracy / `0.0231` Brier** on Cloud TPU v7x (`flide-torchtpu`) vs. **`99.0%` accuracy / `0.0230` Brier** on NVIDIA B200 (`flide 0.1.22`); `OmniJev/OneJev1.6-4B` (BF16) scores **`91.0%` / `0.1172` Brier** on TPU v7x vs. **`91.0%` / `0.1179` Brier** on B200 — with Gate 1 passing (`max TVD = 0.0063–0.0128`) on both accelerators.
 - **Long-context W3 (16k/20Q) parity & state-forking efficiency:** Cloud TPU v7x (`flide-torchtpu`) reaches **`84–87%` of NVIDIA B200 per-chip throughput on W3** (`20.4` vs `24.2` dec/s/chip on `kev-27b`; `89.6` vs `103.2` on `OneJev1.6-4B`), achieving **`16.3x–18.1x`** measured state-forking speedup over isolated `Q=1` evaluation (`93–104%` of theoretical token-work reduction).
-- **Real upstream `vLLM 0.34.0` baseline (`Qwen/Qwen3.5-27B`, `/v1/systemone`, APC ON):** On NVIDIA B200, `Flide 0.1.22` beats `vLLM 0.34.0` by **`1.67x`** (W1), **`3.11x`** (W2), and **`1.56x`** (W3); on W2 and W3, Cloud TPU v7x (`flide-torchtpu`) beats B200 `vLLM 0.34.0` per chip by **`1.86x`** (`38.7` vs `20.8` d/s/c) and **`1.37x`** (`20.3` vs `14.8` d/s/c). On Cloud TPU v7x, `vllm-torchtpu 0.33.0` currently returns HTTP 500 (`No logprobs available for item 0`) on `/v1/systemone`.
+- **Real 2×2 `Flide` vs. `vLLM` baseline (`Qwen/Qwen3.5-27B`, `/v1/systemone`, APC ON):** On NVIDIA B200, `Flide 0.1.22` beats `vLLM 0.34.0` by **`1.67x`** (W1), **`3.11x`** (W2), and **`1.56x`** (W3). On Cloud TPU v7x, `flide-torchtpu 0.1.0` beats `vllm-torchtpu 0.33.0` (`TP=2 DP=4`, with our `logprob_token_ids` gather fix) by **`2.15x`** (W1: `42.4` vs `19.7` d/s/c), **`4.28x`** (W2: `38.7` vs `9.05` d/s/c), and **`5.61x`** (W3: `20.3` vs `3.62` d/s/c) — and outperforms B200 `vLLM 0.34.0` per chip by **`1.86x`** (W2) and **`1.37x`** (W3).
 - **Gate 1 catches live FP8 drift identically across accelerators:** Dynamic per-token FP8 (`--quantize fp8`) triggered Gate 1 on both TPU v7x (`max TVD = 0.0277`) and B200 (`max TVD = 0.0321–0.0401`) and was automatically excluded from certified BF16 frontiers.
 
 ## Quick Start
