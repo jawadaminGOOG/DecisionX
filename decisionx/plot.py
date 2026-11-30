@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 
 from .schema import DecisionXResult
 from .workloads import WORKLOADS
@@ -270,16 +272,108 @@ def _style_axes(ax, dark: bool) -> None:
     ax.grid(True, linestyle="--", linewidth=0.6, color=grid, alpha=0.7)
 
 
-TP_STYLES: dict[int, tuple[str, str, float, float]] = {
-    1: ("-", "o", 2.3, 0.95),
-    2: ("--", "s", 2.0, 0.88),
-    4: ("-.", "^", 1.9, 0.85),
-    8: (":", "D", 1.8, 0.82),
-}
+def _format_ms_tick(val: float, _pos: int = 0) -> str:
+    if val >= 1000:
+        sec = val / 1000.0
+        return f"{int(sec)}s" if abs(sec - round(sec)) < 1e-6 else f"{sec:g}s"
+    return f"{int(round(val))}ms"
+
+
+def _nice_log_ticks(xmin: float, xmax: float) -> list[float]:
+    candidates = [
+        10, 20, 25, 50, 75, 100, 150, 200, 250, 300, 500, 750,
+        1000, 1500, 2000, 3000, 5000, 7500, 10000, 15000, 20000, 30000, 50000,
+    ]
+    in_range = [c for c in candidates if xmin <= c <= xmax]
+    # Thin out ticks if too crowded on log scale
+    selected: list[float] = []
+    for c in in_range:
+        if not selected or math.log10(c) - math.log10(selected[-1]) >= 0.28:
+            selected.append(c)
+    return selected
+
+
+def _short_tp_tag(r: DecisionXResult) -> str:
+    if (
+        r.parallelism.tp == 1
+        and r.parallelism.dp > 1
+        and r.hardware.physical_chips > 0
+        and round(r.parallelism.dp / r.hardware.physical_chips) >= 2
+    ):
+        per_chip = int(round(r.parallelism.dp / r.hardware.physical_chips))
+        return f"TP=1 ({per_chip}xDP)"
+    return f"TP={r.parallelism.tp}"
+
+
+def _short_stack_label(accel: str, eng: str, ver: str) -> str:
+    accel_nice = {
+        "nvidia-b200": "NVIDIA B200",
+        "tpu-v7x": "Cloud TPU v7x",
+    }.get(accel, accel)
+    eng_nice = eng if ver == "unknown" else f"{eng} {ver}"
+    return f"{accel_nice} · {eng_nice}"
+
+
+def _select_frontier_points(srows: list[DecisionXResult]) -> list[tuple[float, float, DecisionXResult, str]]:
+    """Extract clean, monotonic closed-loop Pareto points per (accelerator, engine).
+
+    - Uses closed-loop concurrency sweeps (falling back to all rows if none exist)
+      so open-loop arrival rates never create mixed-unit spikes.
+    - Drops under-utilized `c < DP` points on multi-replica configs to remove
+      vertical idle-replica cliffs.
+    - Selects each TP layout's optimal knee (lowest latency at >=97% of that TP's
+      peak throughput), plus its low-latency `c = DP` entry point when concurrency
+      adds >12% throughput gain on a single-TP stack.
+    """
+    closed = [r for r in srows if r.workload.mode == "closed_loop"]
+    pool = closed if closed else srows
+
+    by_tp: dict[tuple[int, int], list[DecisionXResult]] = defaultdict(list)
+    for r in pool:
+        by_tp[(r.parallelism.tp, r.parallelism.dp)].append(r)
+
+    cands: list[tuple[float, float, DecisionXResult, str]] = []
+    multi_tp = len(by_tp) > 1
+    for (tp, dp), trows in sorted(by_tp.items()):
+        # Filter out under-utilized c < DP runs when saturated (c >= DP) runs exist
+        active = [r for r in trows if r.workload.concurrency >= dp]
+        use = active if active else trows
+        pts = [(r.metrics.latency_p95_ms, r.metrics.decisions_per_sec_per_chip, r) for r in use]
+        env = _pareto_envelope(pts)
+        if not env:
+            continue
+        y_peak = max(pt[1] for pt in env)
+        knee = next((pt for pt in env if pt[1] >= 0.97 * y_peak), env[-1])
+        tp_lbl = _short_tp_tag(knee[2])
+        if multi_tp:
+            # Multi-TP stack: TP=4 -> TP=2 -> TP=1 forms the clean trade-off curve
+            cands.append((knee[0], knee[1], knee[2], tp_lbl))
+            # If the lowest-TP layout also has a meaningful low-latency point before its knee, keep it without duplicating TP label
+            if tp == min(k[0] for k in by_tp) and env[0][1] < 0.85 * knee[1] and env[0][0] < 0.7 * knee[0]:
+                cands.append((env[0][0], env[0][1], env[0][2], ""))
+        else:
+            # Single-TP stack: keep clean clipped concurrency ramp from c>=DP to knee
+            clipped = _clip_saturated_tail(env, peak_ratio=0.97, max_latency_mult=1.20)
+            for idx_p, pt in enumerate(clipped):
+                lbl = tp_lbl if idx_p == len(clipped) - 1 else ""
+                cands.append((pt[0], pt[1], pt[2], lbl))
+
+    # Extract final non-dominated frontier across the selected TP knees
+    ordered = sorted(cands, key=lambda t: (t[0], -t[1]))
+    frontier: list[tuple[float, float, DecisionXResult, str]] = []
+    best_y = -1.0
+    for pt in ordered:
+        if pt[1] > best_y + 1e-9:
+            frontier.append(pt)
+            best_y = pt[1]
+    return frontier
 
 
 def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Path]:
-    """Generate precision-separated light and dark per-TP Pareto charts grouped by (model_id, precision)."""
+    """Generate precision-separated light and dark two-row charts:
+    Row 1: Clean log-X empirical Pareto frontier (TP=4 -> TP=2 -> TP=1, closed-loop, c >= DP).
+    Row 2: Aligned peak-throughput horizontal bar summary (decisions/sec/physical chip).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     generated: list[Path] = []
 
@@ -293,52 +387,71 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
             continue
         safe_model = model_id.replace("/", "_").replace(".", "_")
 
-        # Assign consistent colors per (accelerator, engine, version) across all panels
         all_stacks = sorted({(r.hardware.accelerator, r.engine.name, r.engine.version) for r in mrows})
         stack_colors = {sk: PALETTE[i % len(PALETTE)] for i, sk in enumerate(all_stacks)}
+        stack_markers = {sk: MARKERS[i % len(MARKERS)] for i, sk in enumerate(all_stacks)}
 
         for dark in (False, True):
-            fig, axes = plt.subplots(1, len(present_wls), figsize=(7.0 * len(present_wls), 6.2), dpi=170, squeeze=False)
+            n_cols = len(present_wls)
+            fig, axes = plt.subplots(
+                2,
+                n_cols,
+                figsize=(6.8 * n_cols, 8.2),
+                dpi=180,
+                squeeze=False,
+                gridspec_kw={"height_ratios": [1.55, 0.85], "hspace": 0.44, "wspace": 0.16},
+            )
             fg = "#e2e8f0" if dark else "#0f172a"
             sub_fg = "#94a3b8" if dark else "#475569"
             leg_bg = "#1e293b" if dark else "#f8fafc"
-            leg_ec = "#334155" if dark else "#e2e8f0"
+            leg_ec = "#334155" if dark else "#cbd5e1"
+            bar_bg = "#1e293b" if dark else "#f1f5f9"
             legend_handles: dict[str, Any] = {}
 
             for idx, wid in enumerate(present_wls):
-                ax = axes[0][idx]
-                _style_axes(ax, dark)
+                ax_top = axes[0][idx]
+                ax_bar = axes[1][idx]
+                _style_axes(ax_top, dark)
+                _style_axes(ax_bar, dark)
                 wrows = [r for r in mrows if r.workload.id == wid]
 
-                # Group by (accelerator, engine, version, tp_sort, tp_label) for per-TP connected curves
-                by_curve: dict[tuple[str, str, str, int, str], list[DecisionXResult]] = defaultdict(list)
+                by_stack: dict[tuple[str, str, str], list[DecisionXResult]] = defaultdict(list)
                 for r in wrows:
-                    tp_sort, tp_lbl = _tp_tag(r)
-                    by_curve[(r.hardware.accelerator, r.engine.name, r.engine.version, tp_sort, tp_lbl)].append(r)
+                    by_stack[(r.hardware.accelerator, r.engine.name, r.engine.version)].append(r)
 
-                # Precompute clipped per-TP envelopes so axis limits zoom cleanly to plotted data
-                curve_envs: list[tuple[tuple[str, str, str, int, str], list[DecisionXResult], list[tuple[float, float, DecisionXResult]]]] = []
-                for ckey in sorted(by_curve):
-                    srows = by_curve[ckey]
-                    all_pts = [
-                        (r.metrics.latency_p95_ms, r.metrics.decisions_per_sec_per_chip, r)
-                        for r in srows
-                    ]
-                    env = _clip_saturated_tail(_pareto_envelope(all_pts))
-                    if env:
-                        curve_envs.append((ckey, srows, env))
+                # Compute clean frontiers for Row 1
+                stack_frontiers: list[tuple[tuple[str, str, str], list[DecisionXResult], list[tuple[float, float, DecisionXResult, str]]]] = []
+                for sk in all_stacks:
+                    if sk not in by_stack:
+                        continue
+                    srows = by_stack[sk]
+                    fr = _select_frontier_points(srows)
+                    if fr:
+                        stack_frontiers.append((sk, srows, fr))
 
-                plotted_xs = [pt[0] for _, _, env in curve_envs for pt in env]
-                plotted_ys = [pt[1] for _, _, env in curve_envs for pt in env]
-                panel_xspan = max(max(plotted_xs, default=1.0) * 1.14, 50.0)
-                panel_yspan = max(max(plotted_ys, default=1.0) * 1.24, 10.0)
+                all_x = [pt[0] for _, _, fr in stack_frontiers for pt in fr]
+                all_y = [pt[1] for _, _, fr in stack_frontiers for pt in fr]
+                xmin = max(min(all_x, default=10.0) * 0.72, 1.0)
+                xmax = max(max(all_x, default=1000.0) * 1.38, xmin * 2.5)
+                ymax = max(max(all_y, default=10.0) * 1.24, 10.0)
+
+                ax_top.set_xscale("log")
+                ax_top.set_xlim(xmin, xmax)
+                ax_top.set_ylim(0, ymax)
+                ticks = _nice_log_ticks(xmin, xmax)
+                if ticks:
+                    ax_top.xaxis.set_major_locator(FixedLocator(ticks))
+                    ax_top.xaxis.set_major_formatter(FuncFormatter(_format_ms_tick))
+                    ax_top.xaxis.set_minor_locator(NullLocator())
+
+                log_min, log_max = math.log10(xmin), math.log10(xmax)
                 placed_boxes: list[tuple[float, float, float, float]] = []
 
                 def _text_box(nx: float, ny: float, text: str, ox: float, oy: float, ha: str) -> tuple[float, float, float, float]:
-                    w = len(text) * 0.0185 + 0.038
-                    h = 0.068
-                    cx = nx + ox / 430.0
-                    cy = ny + oy / 315.0
+                    w = len(text) * 0.019 + 0.035
+                    h = 0.072
+                    cx = nx + ox / 410.0
+                    cy = ny + oy / 280.0
                     if ha == "left":
                         x0, x1 = cx, cx + w
                     elif ha == "right":
@@ -351,107 +464,142 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                 def _overlaps(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> bool:
                     return not (b1[2] < b2[0] or b2[2] < b1[0] or b1[3] < b2[1] or b2[3] < b1[1])
 
-                for (accel, eng, ver, tp_sort, tp_lbl), srows, env in curve_envs:
-                    col = stack_colors[(accel, eng, ver)]
-                    ls, mk, lw, alpha = TP_STYLES.get(tp_sort, (":", "D", 1.8, 0.85))
-                    base_lbl = f"{accel} · {eng}" if ver == "unknown" else f"{accel} · {eng} ({ver})"
-                    lbl = f"{base_lbl} · {tp_lbl}"
+                for sk, srows, fr in stack_frontiers:
+                    accel, eng, ver = sk
+                    col = stack_colors[sk]
+                    mk = stack_markers[sk]
+                    lbl = _short_stack_label(accel, eng, ver)
                     if not all(r.gates.all_hard_gates_pass for r in srows):
                         lbl += " [>0.02 TVD]"
 
-                    (line_handle,) = ax.plot(
-                        [t[0] for t in env],
-                        [t[1] for t in env],
-                        linestyle=ls,
-                        linewidth=lw,
+                    (line_h,) = ax_top.plot(
+                        [t[0] for t in fr],
+                        [t[1] for t in fr],
+                        linestyle="-",
+                        linewidth=2.6,
                         color=col,
-                        alpha=alpha,
+                        alpha=0.95,
                         marker=mk,
-                        markersize=7.2,
+                        markersize=8.2,
                         markerfacecolor=col,
                         markeredgecolor="#ffffff" if not dark else "#0f172a",
-                        markeredgewidth=1.0,
+                        markeredgewidth=1.2,
                         label=lbl,
                         zorder=5,
                     )
                     if lbl not in legend_handles:
-                        legend_handles[lbl] = line_handle
+                        legend_handles[lbl] = line_h
 
-                    # Label lowest-latency and peak-throughput endpoints with compact load tags (c=1, c=8, λ=20)
-                    cand_indices: list[int] = [0]
-                    if len(env) >= 2:
-                        lx, ly, _ = env[0]
-                        rx, ry, _ = env[-1]
-                        if abs(rx - lx) < 0.10 * panel_xspan and abs(ry - ly) < 0.08 * panel_yspan:
-                            cand_indices = [len(env) - 1]
+                    # Annotate TP knees only (clean, sparse, zero overlap)
+                    for p_idx, (kx, ky, _kr, tp_lbl) in enumerate(fr):
+                        if not tp_lbl:
+                            continue
+                        nx_p = (math.log10(max(kx, 1e-6)) - log_min) / max(log_max - log_min, 1e-6)
+                        ny_p = ky / max(ymax, 1e-6)
+                        if nx_p > 0.78:
+                            prefs = [((-6, 10), "right"), ((-6, -16), "right"), ((0, 12), "center"), ((-6, 22), "right")]
+                        elif p_idx == 0 and len(fr) > 1:
+                            prefs = [((7, -15), "left"), ((7, 10), "left"), ((-6, -15), "right"), ((7, 22), "left")]
                         else:
-                            cand_indices.append(len(env) - 1)
-
-                    for pos_i, e_idx in enumerate(cand_indices):
-                        kx, ky, kr = env[e_idx]
-                        txt = _load_label(kr)
-                        nx_p, ny_p = kx / max(panel_xspan, 1e-6), ky / max(panel_yspan, 1e-6)
-
-                        if pos_i == 0 and len(cand_indices) > 1:
-                            prefs = [((5, -13), "left"), ((5, 9), "left"), ((-5, -13), "right"), ((5, 19), "left")]
-                        else:
-                            if nx_p < 0.22:
-                                prefs = [((4, 9), "left"), ((4, -14), "left"), ((4, 20), "left"), ((4, -24), "left")]
-                            else:
-                                prefs = [((-4, 9), "right"), ((4, 9), "left"), ((-4, -14), "right"), ((0, 10), "center"), ((-4, 20), "right")]
+                            prefs = [((0, 11), "center"), ((7, 10), "left"), ((-6, 10), "right"), ((0, -16), "center"), ((0, 22), "center")]
 
                         chosen_off, chosen_ha = prefs[0]
-                        chosen_box = _text_box(nx_p, ny_p, txt, chosen_off[0], chosen_off[1], chosen_ha)
+                        chosen_box = _text_box(nx_p, ny_p, tp_lbl, chosen_off[0], chosen_off[1], chosen_ha)
                         for cand_off, cand_ha in prefs:
-                            cbox = _text_box(nx_p, ny_p, txt, cand_off[0], cand_off[1], cand_ha)
+                            cbox = _text_box(nx_p, ny_p, tp_lbl, cand_off[0], cand_off[1], cand_ha)
                             if cbox[0] >= -0.02 and cbox[2] <= 1.02 and not any(_overlaps(cbox, pb) for pb in placed_boxes):
                                 chosen_off, chosen_ha, chosen_box = cand_off, cand_ha, cbox
                                 break
 
-                        ax.annotate(
-                            txt,
+                        ax_top.annotate(
+                            tp_lbl,
                             (kx, ky),
                             textcoords="offset points",
                             xytext=chosen_off,
                             ha=chosen_ha,
-                            fontsize=7.2,
+                            fontsize=7.8,
                             fontweight="bold",
                             color=col,
                             zorder=6,
                         )
                         placed_boxes.append(chosen_box)
 
-                ax.set_ylim(0, panel_yspan)
-                ax.set_xlim(0, panel_xspan)
-                ax.set_xlabel("p95 Time to Decision (ms, Left = Faster)", fontsize=9.8)
+                ax_top.set_xlabel("p95 Time to Decision (log scale, Left = Faster)", fontsize=9.2)
                 if idx == 0:
-                    ax.set_ylabel("Decisions / sec / Physical Chip (Higher = Better)", fontsize=9.8)
-                ax.set_title(WORKLOADS[wid].display_name, fontsize=10.8, fontweight="bold", pad=10)
+                    ax_top.set_ylabel("Decisions / sec / Physical Chip\n(Higher = Better)", fontsize=9.4)
+                ax_top.set_title(WORKLOADS[wid].display_name, fontsize=11.0, fontweight="bold", pad=10)
+
+                # Row 2: Aligned Peak Throughput Horizontal Bar Chart (includes open-loop peaks to match tables)
+                bar_entries: list[tuple[str, float, str, str]] = []
+                for sk in all_stacks:
+                    if sk not in by_stack:
+                        continue
+                    srows = by_stack[sk]
+                    best_r = max(srows, key=lambda r: r.metrics.decisions_per_sec_per_chip)
+                    accel, eng, ver = sk
+                    short_name = f"{'B200' if accel == 'nvidia-b200' else ('TPU v7x' if accel == 'tpu-v7x' else accel)} · {eng}"
+                    bar_entries.append((
+                        short_name,
+                        best_r.metrics.decisions_per_sec_per_chip,
+                        stack_colors[sk],
+                        _short_tp_tag(best_r),
+                    ))
+
+                y_pos = list(range(len(bar_entries)))[::-1]
+                bar_max = max((b[1] for b in bar_entries), default=10.0)
+                ax_bar.set_xlim(0, bar_max * 1.36)
+                ax_bar.grid(True, axis="x", linestyle="--", linewidth=0.6, color="#334155" if dark else "#e2e8f0", alpha=0.7)
+                ax_bar.grid(False, axis="y")
+                ax_bar.set_axisbelow(True)
+
+                for yp, (sname, val, col, best_tp) in zip(y_pos, bar_entries):
+                    ax_bar.barh(yp, bar_max * 1.36, height=0.56, color=bar_bg, alpha=0.45, zorder=1)
+                    ax_bar.barh(yp, val, height=0.56, color=col, alpha=0.92, zorder=3)
+                    val_txt = f"{val:.1f}" if val >= 10 else f"{val:.2f}"
+                    ax_bar.text(
+                        val + bar_max * 0.025,
+                        yp,
+                        f"{val_txt} d/s/c  ({best_tp})",
+                        va="center",
+                        ha="left",
+                        fontsize=8.0,
+                        fontweight="bold",
+                        color=fg,
+                        zorder=4,
+                    )
+
+                ax_bar.set_yticks(y_pos)
+                if idx == 0:
+                    ax_bar.set_yticklabels([b[0] for b in bar_entries], fontsize=8.6, fontweight="bold", color=fg)
+                else:
+                    ax_bar.set_yticklabels([])
+                ax_bar.tick_params(axis="y", length=0)
+                ax_bar.set_xlabel("Peak Throughput (Decisions / sec / Physical Chip)", fontsize=8.8)
+                ax_bar.set_title("Peak Per-Chip Throughput", fontsize=9.6, fontweight="bold", color=sub_fg, loc="left", pad=6)
 
             fig.suptitle(
-                f"DecisionX Empirical Pareto Frontier — {model_id} ({precision.upper()})",
-                fontsize=12.8,
+                f"DecisionX Benchmark — {model_id} ({precision.upper()})",
+                fontsize=13.4,
                 fontweight="bold",
                 color=fg,
-                y=0.98,
+                y=0.982,
             )
             all_verified = all(r.gates.all_hard_gates_pass for r in mrows)
             subtitle = (
-                "Higher & Further Left = Better  ·  Per-TP Curves (Saturated Queueing Tails Clipped)  ·  0 Failed Requests  ·  Exactness Gate Verified"
+                "Top: Log-X Pareto Frontier Across Tensor Parallelism (Closed-Loop, c ≥ DP)  ·  Bottom: Peak Verified Per-Chip Throughput  ·  0 Failed Requests  ·  Gate 1 Verified"
                 if all_verified
-                else "Higher & Further Left = Better  ·  Per-TP Curves (Saturated Queueing Tails Clipped)  ·  0 Failed Requests  ·  Experimental Track (See Legend)"
+                else "Top: Log-X Pareto Frontier Across Tensor Parallelism (Closed-Loop, c ≥ DP)  ·  Bottom: Peak Per-Chip Throughput  ·  0 Failed Requests  ·  Experimental Track"
             )
             fig.text(
                 0.5,
-                0.93,
+                0.945,
                 subtitle,
                 ha="center",
-                fontsize=8.5,
+                fontsize=8.6,
                 color=sub_fg,
             )
             n_leg = len(legend_handles)
             ncol = 2 if n_leg == 4 else min(max(n_leg, 1), 3)
-            nrows_leg = (n_leg + ncol - 1) // ncol if n_leg else 1
             if legend_handles:
                 fig.legend(
                     list(legend_handles.values()),
@@ -462,14 +610,14 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                     frameon=True,
                     facecolor=leg_bg,
                     edgecolor=leg_ec,
-                    framealpha=0.92,
-                    fontsize=8.2,
+                    framealpha=0.94,
+                    fontsize=8.6,
                     labelcolor=fg,
-                    columnspacing=1.6,
+                    columnspacing=1.8,
                     handlelength=2.4,
                 )
-            bottom_margin = 0.09 + 0.042 * nrows_leg
-            fig.tight_layout(rect=(0, bottom_margin, 1, 0.90))
+            bottom_margin = 0.13 if n_leg <= 3 else 0.16
+            fig.subplots_adjust(left=0.105, right=0.985, top=0.895, bottom=bottom_margin)
 
             theme = "dark" if dark else "light"
             out_png = out_dir / f"decisionx_{safe_model}_{precision}_{theme}.png"
