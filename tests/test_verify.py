@@ -231,6 +231,35 @@ async def test_near_threshold_tvd_and_token_based_forking_ratio():
     r_fail_mean = await _run_bias(0.015, mean_thr=0.005)
     assert r_fail_mean.passed is False
 
+    # Usage-missing fallback should compute the analytical 128-token estimate cleanly
+    async def no_usage_handle(request: web.Request) -> web.Response:
+        body = await request.json()
+        ans = {}
+        for qid, q in body["questions"].items():
+            if q["type"] == "noul":
+                ans[qid] = {"type": "noul", "noul": 0.7}
+            elif q["type"] == "choice":
+                keys = list(q["criteria"].keys())
+                ans[qid] = {"type": "choice", "choice": keys[0], "probabilities": {k: 1.0 / len(keys) for k in keys}, "confidence": 1.0 / len(keys)}
+            else:
+                n = len(q["criteria"])
+                ans[qid] = {"type": "score", "score": 1.0, "legend": {}, "probabilities": {str(i): 1.0 / n for i in range(n)}, "confidence": 1.0 / n}
+        return web.json_response({"model": body["model"], "answers": ans})
+
+    app = web.Application()
+    app.router.add_post("/v1/systemone", no_usage_handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    try:
+        r_fb = await run_exactness_gate(url, adapter, model="mock", workloads=("W1",), bundles_per_workload=2, stress_bundles=0)
+        expected_theo = (5 * (1024 + 128.0)) / (1024 + 5 * 128.0)
+        assert r_fb.state_forking[0].theoretical_token_reduction == pytest.approx(expected_theo, abs=0.01)
+    finally:
+        await runner.cleanup()
+
 
 async def test_fixed_vector_calibration_brier_ece_nll():
     """Verify exact Brier, ECE, and NLL math on a known fixed probability vector (p=0.80 on 10 true/false cases)."""

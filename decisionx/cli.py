@@ -163,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(report, indent=2) + "\n")
         ok = report["exactness"]["passed"] and report.get("reference_quality", {}).get("passed", True)
-        return 0 if ok else 2
+        return 0 if ok else 3
 
     if args.command == "bench":
         adapter = get_adapter(args.adapter)
@@ -261,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
             all_ok = all(r.certification_tier == "certified" for r in results)
         else:
             all_ok = all(r.gates.all_hard_gates_pass for r in results)
-        return 0 if all_ok else 2
+        return 0 if all_ok else 3
 
     if args.command == "plot":
         from .plot import load_results, plot_pareto_charts, write_calibration_markdown, write_summary_csv

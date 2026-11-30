@@ -6,11 +6,11 @@ Adds an opt-in, experimental `DecisionX` benchmark track under `experimental/dec
 
 - **Specification & Reference Results:** [jawadaminGOOG/DecisionX](https://github.com/jawadaminGOOG/DecisionX) ([RFC-001](https://github.com/jawadaminGOOG/DecisionX/blob/main/docs/RFC-001-decisionx.md), [summary.csv](https://github.com/jawadaminGOOG/DecisionX/blob/main/results/v0.1-reference/summary.csv), [CALIBRATION.md](https://github.com/jawadaminGOOG/DecisionX/blob/main/results/v0.1-reference/CALIBRATION.md))
 - **End-to-End Multi-Hardware Reference (`228` live operating points across NVIDIA B200 and Cloud TPU v7x):**[^1]
-  - `jaredpalmer/kev-27b` (BF16): `99.0%` `S1MB (n=100)` accuracy on both NVIDIA B200 (`flide 0.1.22`, Brier `0.0230`, `W1=86.9 / W2=70.2 / W3=24.2` d/s/c) and Cloud TPU v7x (`flide-torchtpu 0.1.0`, Brier `0.0231`, `W1=50.1 / W2=52.4 / W3=20.4` d/s/c).
-  - `OmniJev/OneJev1.6-4B` (BF16): `91.0%` `S1MB (n=100)` accuracy on both NVIDIA B200 (`flide 0.1.22`, Brier `0.1179`, `W1=405.1 / W2=323.6 / W3=103.2` d/s/c) and Cloud TPU v7x (`flide-torchtpu 0.1.0`, Brier `0.1172`, `W1=165.2 / W2=221.6 / W3=89.6` d/s/c).
+  - `jaredpalmer/kev-27b` (BF16): `99.0%` `S1MB (n=100)` accuracy on both NVIDIA B200 (`flide 0.1.22`, Brier `0.0230`, `W1=86.9 / W2=70.2 / W3=24.2` d/s/c) and Cloud TPU v7x (`flide-torchtpu 0.1.0`, Brier `0.0231`, `W1=50.1 / W2=50.6 / W3=20.4` d/s/c).
+  - `OmniJev/OneJev1.6-4B` (BF16): `91.0%` `S1MB (n=100)` accuracy on both NVIDIA B200 (`flide 0.1.22`, Brier `0.1179`, `W1=399.7 / W2=314.5 / W3=103.2` d/s/c) and Cloud TPU v7x (`flide-torchtpu 0.1.0`, Brier `0.1172`, `W1=165.2 / W2=173.4 / W3=89.6` d/s/c).
   - `Qwen/Qwen3.5-27B` (BF16, experimental `/v1/systemone` 2×2 check):[^2] On NVIDIA B200, `Flide 0.1.22` runs at `1.67x` (W1), `3.11x` (W2), and `1.56x` (W3) over `vLLM 0.34.0` (APC ON). On Cloud TPU v7x, `flide-torchtpu 0.1.0` runs at `2.15x` (W1), `4.28x` (W2), and `5.60x` (W3) over `vllm-torchtpu 0.33.0` (APC ON, with [vllm-torchtpu#3922](https://github.com/vllm-project/vllm-torchtpu/pull/3922)).
 
-[^1]: Reference points were collected with `trials=1`, `32–128` requests per point, and `builtin-public-prose` (12 synthetic paragraphs, exact model tokenization). TPU runs used `flide-tpu serve-dist`. Peak values include open-loop sweeps where measured; Pareto frontiers are closed-loop (`c >= DP`).
+[^1]: Reference peaks are closed-loop (`c >= DP` for Pareto; open-loop sweeps are in `summary.csv`). Collected with `trials=1`, `32–128` requests/point, `builtin-public-prose` (12 synthetic paragraphs, exact model tokenization), first-point warmup per workload (updated to per-level warmup for v0.2), and `builtin-triage-10` sweep smoke calibration (full `S1MB n=100` via `decisionx verify`). TPU runs used `flide-tpu serve-dist`.
 [^2]: Experimental cross-engine check: all four `Qwen/Qwen3.5-27B` `/v1/systemone` stacks had bundled-vs-isolated `max TVD` in `0.023–0.061` (above the `0.02` Gate 1 threshold) with `100%` `builtin-triage-10` smoke accuracy. Layout and sweep ranges differed across engines (`vllm-torchtpu` ran `TP=2 DP=4` vs. `flide-torchtpu` `TP=1 DP=8`; B200 `vLLM` was swept to `c=16` vs. `c=32` on Flide).
 
 <details>
@@ -53,8 +53,8 @@ Adds an opt-in, experimental `DecisionX` benchmark track under `experimental/dec
 - [x] I have tested my changes locally
 - [x] I have updated documentation if necessary
 - [x] **If `python -m infx.matrix.changed --base origin/main` lists affected config keys, I have appended one new entry covering them to the physical end of `inferencex-e2e/perf-changelog.yaml`; if it lists none, I have added none. I have not edited historical entries** *(N/A — experimental track only, no matrix configs touched)*
-- [ ] **If this PR appends an `inferencex-e2e/perf-changelog.yaml` entry, it carries exactly one primary sweep label** *(N/A — no `perf-changelog.yaml` entry)*
-- [ ] **Before merging via reuse, a maintainer with write access to the repository has commented `/use <run_id>` (or the legacy `/reuse-sweep-run`) on this PR** *(N/A — experimental track only)*
+- [ ] **If this PR appends an `inferencex-e2e/perf-changelog.yaml` entry, it carries exactly one primary sweep label** (a maintainer applies it on fork PRs): `full-sweep-fail-fast` (recommended), `full-sweep-enabled`, or `non-canary-full-sweep-enabled`. Optional modifiers `all-evals`, `evals-only`, `agentx-fast`, and `evals-last` require a primary label; `evals-only` and `agentx-fast` block reuse while applied. *(N/A — no `perf-changelog.yaml` entry)*
+- [ ] **Before merging via reuse, a maintainer with write access to the repository has commented `/use <run_id>` (or the legacy `/reuse-sweep-run`) on this PR**. Do this **only once there is a final full sweep that is all green with evals passing**, since after this comment the primary sweep label will no longer automatically kick off new sweeps. Remove and re-add the primary sweep label to force a new sweep. *(N/A — experimental track only)*
 
 </details>
 

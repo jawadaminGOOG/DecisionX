@@ -287,6 +287,12 @@ def _short_stack_label(accel: str, eng: str, ver: str) -> str:
 TP_MARKERS: dict[int, str] = {1: "o", 2: "s", 4: "^", 8: "D"}
 
 
+def _select_peak_throughput(srows: list[DecisionXResult]) -> DecisionXResult:
+    """Select peak throughput from closed-loop sweeps (fallback to all rows if only open-loop exists)."""
+    closed_s = [r for r in srows if r.workload.mode == "closed_loop"] or srows
+    return max(closed_s, key=lambda r: r.metrics.decisions_per_sec_per_chip)
+
+
 def _select_pareto_points(srows: list[DecisionXResult]) -> list[tuple[float, float, DecisionXResult]]:
     """Extract strictly non-dominated closed-loop (c >= DP) Pareto frontier across all TPs."""
     closed = [r for r in srows if r.workload.mode == "closed_loop"]
@@ -377,7 +383,7 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                     short_name = f"{'B200' if accel == 'nvidia-b200' else ('TPU v7x' if accel == 'tpu-v7x' else accel)} · {eng}"
                     col = stack_colors[sk]
 
-                    best_tput = max(srows, key=lambda r: r.metrics.decisions_per_sec_per_chip)
+                    best_tput = _select_peak_throughput(srows)
                     t_entries.append((
                         short_name,
                         best_tput.metrics.decisions_per_sec_per_chip,

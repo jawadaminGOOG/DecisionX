@@ -140,6 +140,18 @@ def test_pareto_envelope_tail_clip_and_empty_inputs():
     assert [p[2] for p in clipped] == ["p1", "p2", "peak"]
 
 
+def test_select_peak_throughput_prefers_closed_loop_over_open_loop():
+    from types import SimpleNamespace
+    from decisionx.plot import _select_peak_throughput
+
+    closed_lo = SimpleNamespace(workload=SimpleNamespace(mode="closed_loop"), metrics=SimpleNamespace(decisions_per_sec_per_chip=120.0))
+    closed_hi = SimpleNamespace(workload=SimpleNamespace(mode="closed_loop"), metrics=SimpleNamespace(decisions_per_sec_per_chip=173.4))
+    open_overload = SimpleNamespace(workload=SimpleNamespace(mode="open_loop"), metrics=SimpleNamespace(decisions_per_sec_per_chip=221.6))
+
+    assert _select_peak_throughput([closed_lo, closed_hi, open_overload]) is closed_hi
+    assert _select_peak_throughput([open_overload]) is open_overload
+
+
 async def test_http_500_fails_reliability_gate_and_seed_sequence_disjoint(tmp_path: Path):
     adapter = SystemOneAdapter()
 

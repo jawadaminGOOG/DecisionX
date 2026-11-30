@@ -15,6 +15,8 @@
 
 ## State-Forking Efficiency (Bundled vs. Sum of Isolated `Q=1` Calls)
 
+> Note: Theoretical token reduction in this v0.1 table used the 128-token analytical branch estimate (which can yield ratios >100%); the harness now computes it directly from server-reported `usage.input_tokens`.
+
 | Model | Accelerator | Engine | Workload | Q | Bundled Mean | Isolated Sum | Measured Speedup | Theoretical Token Reduction | Forking Efficiency |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `OmniJev/OneJev1.6-4B` | `nvidia-b200` | `flide` | `W1-inline-triage` | 5 | 20.6 ms | 79.7 ms | **3.88x** | 3.46x | 112.0% |

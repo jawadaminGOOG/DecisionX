@@ -41,7 +41,7 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 | **`W2`** | **Multi-Rule Policy Audit** | `4,096` tokens | `15` | 8 binary, 5 `choice`, 2 ordinal `score` |
 | **`W3`** | **Long-Document Evaluation** | `16,384` tokens | `20` | 10 binary, 6 `choice`, 4 ordinal `score` |
 
-- **Performance payloads:** Deterministically sliced from a pinned, openly licensed public real-text corpus (e.g., FineWeb / Wikipedia snapshots, plus a built-in public-domain prose fallback for zero-download smoke tests) to exact token lengths with zero cross-request prefix reuse.
+- **Performance payloads:** Deterministically sliced to exact token lengths with zero cross-request prefix reuse; supports Hugging Face corpora (`fineweb` / `wikipedia`) as well as `builtin-public-prose` (12 synthetic prose paragraphs used in the v0.1 reference runs).
 - **Accuracy & calibration validation:** Never evaluated on synthetic prompts—validated strictly on labeled public suites (`hotchpotch/S1MB-english-v1`, Kev's public evaluation suite, and a built-in 10-case triage smoke check).
 
 ### Primary Axes & Mandatory Certification Gates

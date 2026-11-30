@@ -14,7 +14,7 @@ bench_rc=0
 decisionx bench "$@" || bench_rc=$?
 if [[ "${bench_rc}" -eq 0 ]]; then
   decisionx plot --input-dir "${OUT_DIR}" --out-dir "${OUT_DIR}/report"
-elif [[ "${bench_rc}" -eq 2 ]]; then
+elif [[ "${bench_rc}" -eq 3 ]]; then
   decisionx plot --include-failed-gates --input-dir "${OUT_DIR}" --out-dir "${OUT_DIR}/report"
 fi
 exit "${bench_rc}"
