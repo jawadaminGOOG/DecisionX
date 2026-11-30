@@ -121,3 +121,57 @@ async def test_skip_verify_cannot_bypass_hard_gates_and_open_loop_runs(tmp_path:
         assert len(load_results(unverified_dir, include_failed_gates=True)) == 1
     finally:
         await runner.cleanup()
+
+
+def test_pareto_envelope_tail_clip_and_empty_inputs():
+    from decisionx.plot import _clip_saturated_tail, _pareto_envelope
+
+    assert _pareto_envelope([]) == []
+    pts = [
+        (100.0, 10.0, "p1"),
+        (150.0, 25.0, "p2"),
+        (160.0, 20.0, "dominated"),
+        (200.0, 40.0, "peak"),
+        (500.0, 40.2, "tail_queue"),  # > 1.25x latency of peak with <1.5% gain
+    ]
+    env = _pareto_envelope(pts)  # type: ignore[arg-type]
+    assert [p[2] for p in env] == ["p1", "p2", "peak", "tail_queue"]
+    clipped = _clip_saturated_tail(env, peak_ratio=0.985, max_latency_mult=1.20)
+    assert [p[2] for p in clipped] == ["p1", "p2", "peak"]
+
+
+async def test_http_500_fails_reliability_gate_and_seed_sequence_disjoint(tmp_path: Path):
+    adapter = SystemOneAdapter()
+
+    async def fail_handle(request: web.Request) -> web.Response:
+        return web.Response(status=500, text="boom")
+
+    app = web.Application()
+    app.router.add_post("/v1/systemone", fail_handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    try:
+        res = await run_benchmark_sweep(
+            base_urls=[url],
+            adapter=adapter,
+            hardware=HardwareSpec(accelerator="tpu-v7x", physical_chips=1.0),
+            engine=EngineSpec(name="mock", version="0.1", adapter="systemone"),
+            model=ModelSpec(id="mock-model", precision="bf16"),
+            parallelism=ParallelismSpec(tp=1, dp=1),
+            workloads=["W1"],
+            conc_list=[1, 2],
+            min_requests=4,
+            warmup_requests=0,
+            trials=2,
+            out_dir=tmp_path,
+        )
+        assert len(res) == 4
+        assert all(r.gates.reliability_pass is False for r in res)
+        assert all(r.gates.all_hard_gates_pass is False for r in res)
+        # All 4 (trial x conc) point seeds must be strictly distinct
+        assert len({r.workload.seed for r in res}) == 4
+    finally:
+        await runner.cleanup()

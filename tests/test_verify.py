@@ -146,3 +146,118 @@ def test_parse_s1mb_row_noul_and_choice():
     assert cases[0].expected_label == "true"
     assert cases[1].question.qtype == "choice"
     assert cases[1].expected_label == "opt2"
+
+
+def test_parse_s1mb_row_score_and_fixed_calibration_math():
+    from decisionx.verify import parse_s1mb_row
+
+    row = {
+        "case_id": "contextual-score-001",
+        "input": {
+            "state_json": '"Server error rate spiked to 45%."',
+            "decisions": [
+                {
+                    "id": "severity",
+                    "type": "score",
+                    "instructions_json": '"Rate severity 0..2."',
+                    "criteria": [
+                        {"id": "0", "description_json": '"Low"'},
+                        {"id": "1", "description_json": '"Medium"'},
+                        {"id": "2", "description_json": '"High"'},
+                    ],
+                },
+            ],
+        },
+        "targets": [
+            {"decision_id": "severity", "ids": ["0", "1", "2"], "probabilities": [0.0, 0.1, 0.9]},
+        ],
+    }
+    cases = parse_s1mb_row(row)
+    assert len(cases) == 1
+    assert cases[0].question.qtype == "score"
+    assert cases[0].question.criteria == ["Low", "Medium", "High"]
+    assert cases[0].expected_label == "2"
+
+
+async def test_near_threshold_tvd_and_token_based_forking_ratio():
+    """Verify near-threshold TVD (0.015 vs 0.025) and usage.input_tokens theoretical forking ratio."""
+    adapter = SystemOneAdapter()
+
+    # Custom mock returning exact input_tokens (1500 bundled vs 1100 isolated per question -> theo = 5*1100/1500 = 3.667)
+    async def _run_bias(bias: float, mean_thr: float = 0.05):
+        async def handle(request: web.Request) -> web.Response:
+            body = await request.json()
+            qs = body.get("questions", {})
+            is_bun = len(qs) > 1
+            ans = {}
+            for qid, q in qs.items():
+                p = 0.60 + (bias if is_bun else 0.0)
+                if q["type"] == "noul":
+                    ans[qid] = {"type": "noul", "noul": p}
+                elif q["type"] == "choice":
+                    keys = list(q["criteria"].keys())
+                    rem = (1.0 - p) / max(len(keys) - 1, 1)
+                    ans[qid] = {"type": "choice", "choice": keys[0], "probabilities": {k: (p if i == 0 else rem) for i, k in enumerate(keys)}, "confidence": p}
+                else:
+                    n = len(q["criteria"])
+                    rem = (1.0 - p) / max(n - 1, 1)
+                    ans[qid] = {"type": "score", "score": 1.0, "legend": {}, "probabilities": {str(i): (p if i == 0 else rem) for i in range(n)}, "confidence": p}
+            toks = 1500 if is_bun else 1100
+            return web.json_response({"model": body["model"], "answers": ans, "usage": {"input_tokens": toks, "output_tokens": 0}})
+
+        app = web.Application()
+        app.router.add_post("/v1/systemone", handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        try:
+            return await run_exactness_gate(
+                url, adapter, model="mock", workloads=("W1",), bundles_per_workload=2, stress_bundles=0,
+                tvd_threshold=0.02, mean_tvd_threshold=mean_thr,
+            )
+        finally:
+            await runner.cleanup()
+
+    r_pass = await _run_bias(0.015, mean_thr=0.02)
+    assert r_pass.passed is True
+    assert r_pass.max_tvd == pytest.approx(0.015, abs=1e-4)
+    assert r_pass.state_forking[0].theoretical_token_reduction == pytest.approx(5 * 1100 / 1500, abs=0.01)
+
+    r_fail_max = await _run_bias(0.025, mean_thr=0.05)
+    assert r_fail_max.passed is False
+
+    r_fail_mean = await _run_bias(0.015, mean_thr=0.005)
+    assert r_fail_mean.passed is False
+
+
+async def test_fixed_vector_calibration_brier_ece_nll():
+    """Verify exact Brier, ECE, and NLL math on a known fixed probability vector (p=0.80 on 10 true/false cases)."""
+    import math
+
+    adapter = SystemOneAdapter()
+    async def handle(request: web.Request) -> web.Response:
+        body = await request.json()
+        # Predict p(true)=0.8 for every case: 5 positive cases correct (p=0.8), 5 negative cases wrong (p_true_label=0.2)
+        ans = {qid: {"type": "noul", "noul": 0.8} for qid in body["questions"]}
+        return web.json_response({"model": "mock", "answers": ans, "usage": {"input_tokens": 64, "output_tokens": 0}})
+
+    app = web.Application()
+    app.router.add_post("/v1/systemone", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    try:
+        cal = await run_calibration_eval(url, adapter, model="mock", suite="builtin-triage-10")
+        assert cal.accuracy == pytest.approx(0.5)
+        # Brier: 5*(1-0.8)^2 + 5*(1-0.2)^2 = 5*0.04 + 5*0.64 = 3.4 / 10 = 0.34
+        assert cal.brier_score == pytest.approx(0.34, abs=1e-4)
+        # All 10 have p_max=0.8, accuracy=0.5 -> ECE = |0.5 - 0.8| = 0.3
+        assert cal.ece == pytest.approx(0.3, abs=1e-4)
+        expected_nll = (-5 * math.log(0.8) - 5 * math.log(0.2)) / 10.0
+        assert cal.nll == pytest.approx(expected_nll, abs=1e-4)
+    finally:
+        await runner.cleanup()

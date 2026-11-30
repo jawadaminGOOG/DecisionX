@@ -9,7 +9,7 @@ from typing import Any
 
 import aiohttp
 
-from .adapters.base import CanonicalQuestion, DecisionAdapter, DecisionBundle
+from .adapters.base import CanonicalQuestion, CanonicalResponse, DecisionAdapter, DecisionBundle
 from .schema import (
     CalibrationResult,
     ExactnessGateResult,
@@ -54,13 +54,12 @@ async def _post_bundle(
     model: str,
     bundle: DecisionBundle,
     headers: dict[str, str] | None = None,
-) -> dict[str, dict[str, float]]:
+) -> CanonicalResponse:
     payload = adapter.build_payload(model=model, bundle=bundle)
     async with session.post(url, json=payload, headers=headers) as resp:
         resp.raise_for_status()
         body = await resp.json()
-    parsed = adapter.parse_response(body, bundle)
-    return parsed.probabilities
+    return adapter.parse_response(body, bundle)
 
 
 async def run_exactness_gate(
@@ -101,16 +100,21 @@ async def run_exactness_gate(
     nonfinite_stress = 0
     wl_bundled_ms: dict[str, list[float]] = {}
     wl_iso_sum_ms: dict[str, list[float]] = {}
+    wl_bundled_toks: dict[str, list[int]] = {}
+    wl_iso_sum_toks: dict[str, list[int]] = {}
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
         loop = asyncio.get_running_loop()
         for b_idx, bundle in enumerate(test_bundles, 1):
             t_b = loop.time()
             t0 = loop.time()
-            bundled_probs = await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)
+            bundled_resp = await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)
+            bundled_probs = bundled_resp.probabilities
             bundled_ms = (loop.time() - t0) * 1000.0
 
             iso_sum_ms = 0.0
+            iso_sum_toks = 0
+            all_iso_have_toks = bundled_resp.input_tokens is not None and bundled_resp.input_tokens > 0
             for q in bundle.questions:
                 iso_bundle = DecisionBundle(
                     bundle_id=f"{bundle.bundle_id}_iso_{q.qid}",
@@ -118,8 +122,13 @@ async def run_exactness_gate(
                     questions=[q],
                 )
                 t_iso = loop.time()
-                iso_probs = await _post_bundle(session, endpoint, adapter, model, iso_bundle, headers=headers)
+                iso_resp = await _post_bundle(session, endpoint, adapter, model, iso_bundle, headers=headers)
+                iso_probs = iso_resp.probabilities
                 iso_sum_ms += (loop.time() - t_iso) * 1000.0
+                if iso_resp.input_tokens is not None and iso_resp.input_tokens > 0:
+                    iso_sum_toks += int(iso_resp.input_tokens)
+                else:
+                    all_iso_have_toks = False
                 p_ref = iso_probs[q.qid]
                 p_bun = bundled_probs[q.qid]
                 tvd = total_variation_distance(p_ref, p_bun)
@@ -132,6 +141,9 @@ async def run_exactness_gate(
             if wid:
                 wl_bundled_ms.setdefault(wid, []).append(bundled_ms)
                 wl_iso_sum_ms.setdefault(wid, []).append(iso_sum_ms)
+                if all_iso_have_toks and bundled_resp.input_tokens is not None:
+                    wl_bundled_toks.setdefault(wid, []).append(int(bundled_resp.input_tokens))
+                    wl_iso_sum_toks.setdefault(wid, []).append(iso_sum_toks)
 
             dt_b = loop.time() - t_b
             print(
@@ -144,9 +156,9 @@ async def run_exactness_gate(
         replicas_checked = 1
         if extra_endpoints and test_bundles:
             probe = test_bundles[0]
-            ref_probs = await _post_bundle(session, endpoint, adapter, model, probe, headers=headers)
+            ref_probs = (await _post_bundle(session, endpoint, adapter, model, probe, headers=headers)).probabilities
             for rep_ep in extra_endpoints:
-                rep_probs = await _post_bundle(session, rep_ep, adapter, model, probe, headers=headers)
+                rep_probs = (await _post_bundle(session, rep_ep, adapter, model, probe, headers=headers)).probabilities
                 for q in probe.questions:
                     tvd = total_variation_distance(ref_probs[q.qid], rep_probs[q.qid])
                     tvds.append(tvd)
@@ -158,10 +170,10 @@ async def run_exactness_gate(
         # Correlated repeated-key stability check (catches GDN/linear-attention numerical blowups)
         for sbundle in generate_correlated_key_stress_bundles(num_bundles=stress_bundles):
             try:
-                s_bundled = await _post_bundle(session, endpoint, adapter, model, sbundle, headers=headers)
+                s_bundled = (await _post_bundle(session, endpoint, adapter, model, sbundle, headers=headers)).probabilities
                 for q in (sbundle.questions[0], sbundle.questions[-1]):
                     iso = DecisionBundle(bundle_id=f"{sbundle.bundle_id}_iso_{q.qid}", context=sbundle.context, questions=[q])
-                    s_iso = await _post_bundle(session, endpoint, adapter, model, iso, headers=headers)
+                    s_iso = (await _post_bundle(session, endpoint, adapter, model, iso, headers=headers)).probabilities
                     tvd = total_variation_distance(s_iso[q.qid], s_bundled[q.qid])
                     tvds.append(tvd)
                     max_diff = max(max_diff, max_abs_diff(s_iso[q.qid], s_bundled[q.qid]))
@@ -182,9 +194,16 @@ async def run_exactness_gate(
         i_mean = max(sum(i_slice) / len(i_slice), 1e-6)
         defn = resolve_workload(wid)
         q_cnt = defn.num_questions
-        # Analytical token-work reduction assuming ~128 branch tokens per question
-        est_branch = 128.0
-        theo = (q_cnt * (defn.context_tokens + est_branch)) / (defn.context_tokens + q_cnt * est_branch)
+        # Prefer exact server-reported input token counts when available; fall back to analytical estimate
+        b_toks = wl_bundled_toks.get(wid, [])
+        i_toks = wl_iso_sum_toks.get(wid, [])
+        if b_toks and len(b_toks) == len(i_toks):
+            bt_slice = b_toks[1:] if len(b_toks) >= 2 else b_toks
+            it_slice = i_toks[1:] if len(i_toks) >= 2 else i_toks
+            theo = (sum(it_slice) / len(it_slice)) / max(sum(bt_slice) / len(bt_slice), 1.0)
+        else:
+            est_branch = 128.0
+            theo = (q_cnt * (defn.context_tokens + est_branch)) / (defn.context_tokens + q_cnt * est_branch)
         speedup = i_mean / b_mean
         fork_stats.append(
             StateForkingEfficiency(
@@ -461,7 +480,7 @@ async def run_calibration_eval(
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
         for case in cases:
             bundle = DecisionBundle(bundle_id=case.case_id, context=case.context, questions=[case.question])
-            probs_map = await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)
+            probs_map = (await _post_bundle(session, endpoint, adapter, model, bundle, headers=headers)).probabilities
             probs = probs_map[case.question.qid]
 
             pred = max(probs.items(), key=lambda kv: kv[1])[0]

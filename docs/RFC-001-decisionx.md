@@ -138,7 +138,7 @@ flowchart LR
 
 #### Reading the Output Chart (Illustrative Sketch — Not Measured Data)
 
-When two platforms (or two serving engines on the same chip) are plotted together, dominated points appear faintly in the background to show the full sweep landscape, while bold lines trace each stack's empirical non-dominated frontier:
+When two platforms (or two serving engines on the same chip) are plotted together, bold lines trace each stack's empirical non-dominated closed-loop (`c >= DP`) frontier with tensor parallelism encoded by marker shape:
 
 ```mermaid
 xychart-beta
@@ -160,7 +160,9 @@ DecisionX separates **Certified** results from **Experimental** runs and enforce
 1. **Zero-Failure and Strict Probability Validation:** Every operating point must finish with zero failed requests, timeouts, non-finite outputs, malformed option sets, or unnormalized probability sums.
 2. **Precision-Separated Chart Views:** Following InferenceX, BF16 and FP8 results are presented in separate precision views (grouped cleanly by accelerator, engine, and engine version) so lower-precision or incompatible engine builds are never silently pooled together.
 3. **Mandatory Same-Precision Branch-Isolation Gate and State-Forking Efficiency:** Before any certified sweep is accepted, the harness evaluates every requested workload twice at the **same precision**—once as bundled multi-question requests and once as isolated single-question requests—spot-checks every data-parallel replica endpoint, and runs a repeated-pattern stress set designed to expose linear-attention numerical instability.
-   - To pass, every replica must show **zero confident top-1 prediction flips**, **zero non-finite stress outputs**, **mean Total Variation Distance below 0.005**, and **maximum Total Variation Distance below 0.02** (calibrated to accommodate natural BF16 accumulation variance across deep hybrid layers while reliably rejecting delimiter leakage and unstable dynamic quantization). Skipping verification automatically fails the hard gates so unverified runs can never enter default certified plots.
+   - To pass, every replica must show **zero confident top-1 prediction flips**, **zero non-finite stress outputs**, **mean Total Variation Distance below 0.005**, and **maximum Total Variation Distance below 0.02**.[^tvd] Skipping verification excludes runs from default verified plots.
+
+[^tvd]: *Threshold history:* The initial draft specified `0.01`; empirical BF16 TP=4 / DP=8 runs showed `0.012–0.013` max TVD from BF16 reduction-order variance with identical `S1MB (n=100)` accuracy (`99.0%`) and Brier (`0.0231` vs `0.0230`), while dynamic FP8 measured `0.028+`. Version 0.1 therefore sets the default to `0.02`.
    - Using the exact same bundled and isolated timings at zero extra cost, DecisionX also reports **State-Forking Efficiency**: the measured end-to-end speedup of bundled execution versus independent single-question calls, compared directly against the theoretical token-work reduction. This exposes how effectively an engine exploits state sharing rather than only measuring raw chip speed.
 4. **Companion Calibration and Trusted BF16 Reference Check:** Alongside the speed charts, every certified model and precision reports accuracy, Brier score, expected calibration error, negative log-likelihood, and confident error rate on labeled public suites. Optimized or quantized engines can additionally be gated against a pinned **trusted BF16 reference evaluation** (bounding accuracy drop and Brier score regression), ensuring that an engine cannot pass branch isolation simply by being equally wrong on both bundled and isolated calls.
 
@@ -178,7 +180,7 @@ DecisionX v1 ships directly alongside this RFC as a standalone, installable open
 
 1. **Protocol-Neutral Closed-Loop and Open-Loop Runner:** A single asynchronous client supporting native System-One endpoints (such as Flide, `flide-torchtpu`, Kev, and vLLM `/v1/systemone` servers) and SGLang's Decisions endpoint, with disjoint warmup/sweep seeds, duration-based steady-state windows, repeated trials, open-loop Poisson arrivals, and optional raw per-request latency export.
 2. **Non-Bypassable Exactness, State-Forking, and Calibration Verifier:** Automated multi-replica verification enforcing strict probability validation, branch-isolation exactness, correlated-key stability, measured state-forking speedup, labeled S1MB calibration (binary, choice, and ordinal score), and optional BF16 reference-quality checks.
-3. **Empirical Pareto Plotter:** Automated generation of precision-separated light and dark Pareto charts from canonical JSON artifacts, extracting the true non-dominated frontier across all verified parallelism and load configurations while displaying dominated sweeps faintly for context.
+3. **Empirical Pareto Plotter:** Automated generation of precision-separated light and dark summary and Pareto charts from canonical JSON artifacts, extracting the true non-dominated closed-loop (`c >= DP`) frontier across verified parallelism and load configurations.
 4. **Cross-Hardware Integration Tests and Reference Runs:** Reproducible end-to-end integration recipes validated against both **Cloud TPU v7x** and **NVIDIA B200** so contributors can test new engines and accelerators cleanly from day one.
 
 ---

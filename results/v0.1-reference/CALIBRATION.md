@@ -1,15 +1,17 @@
 # DecisionX Companion Calibration & Exactness Table
 
+> Smoke calibration (`builtin-triage-10`, `n=10`) embedded during sweeps; full `S1MB (n=100)` results are in [README.md](./README.md). Gate 1 threshold: `max TVD < 0.02`, `mean TVD < 0.005`.
+
 | Model | Precision | Accelerator | Engine | Max / Mean TVD | Calibration Suite | Accuracy | Brier | ECE | ConfErr @ p>=0.9 |
 | :--- | :---: | :--- | :--- | :---: | :--- | ---: | ---: | ---: | ---: |
-| `OmniJev/OneJev1.6-4B` | `bf16` | `nvidia-b200` | `flide 0.1.22` | 0.00850 / 0.00124 (PASS) | `builtin-triage-10` (10) | 100.0% | 0.00117 | 0.0292 | 0.00% |
-| `OmniJev/OneJev1.6-4B` | `bf16` | `tpu-v7x` | `flide-torchtpu 0.1.0` | 0.00629 / 0.00116 (PASS) | `builtin-triage-10` (10) | 100.0% | 0.00120 | 0.0294 | 0.00% |
-| `Qwen/Qwen3.5-27B` | `bf16` | `nvidia-b200` | `flide 0.1.22` | 0.02347 / 0.00302 (FAIL) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0031 | 0.00% |
-| `Qwen/Qwen3.5-27B` | `bf16` | `nvidia-b200` | `vllm 0.34.0` | 0.03796 / 0.00401 (FAIL) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0029 | 0.00% |
-| `Qwen/Qwen3.5-27B` | `bf16` | `tpu-v7x` | `flide-torchtpu 0.1.0` | 0.04165 / 0.00287 (FAIL) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0030 | 0.00% |
-| `Qwen/Qwen3.5-27B` | `bf16` | `tpu-v7x` | `vllm-torchtpu 0.33.0` | 0.06146 / 0.00612 (FAIL) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0030 | 0.00% |
-| `jaredpalmer/kev-27b` | `bf16` | `nvidia-b200` | `flide 0.1.22` | 0.01122 / 0.00145 (PASS) | `builtin-triage-10` (10) | 100.0% | 0.00014 | 0.0096 | 0.00% |
-| `jaredpalmer/kev-27b` | `bf16` | `tpu-v7x` | `flide-torchtpu 0.1.0` | 0.00771 / 0.00121 (PASS) | `builtin-triage-10` (10) | 100.0% | 0.00014 | 0.0095 | 0.00% |
+| `OmniJev/OneJev1.6-4B` | `bf16` | `nvidia-b200` | `flide 0.1.22` | 0.00850 / 0.00124 | `builtin-triage-10` (10) | 100.0% | 0.00117 | 0.0292 | 0.00% |
+| `OmniJev/OneJev1.6-4B` | `bf16` | `tpu-v7x` | `flide-torchtpu 0.1.0` | 0.00629 / 0.00116 | `builtin-triage-10` (10) | 100.0% | 0.00120 | 0.0294 | 0.00% |
+| `Qwen/Qwen3.5-27B` | `bf16` | `nvidia-b200` | `flide 0.1.22` | 0.02347 / 0.00302 (>0.02) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0031 | 0.00% |
+| `Qwen/Qwen3.5-27B` | `bf16` | `nvidia-b200` | `vllm 0.34.0` | 0.03796 / 0.00401 (>0.02) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0029 | 0.00% |
+| `Qwen/Qwen3.5-27B` | `bf16` | `tpu-v7x` | `flide-torchtpu 0.1.0` | 0.04165 / 0.00287 (>0.02) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0030 | 0.00% |
+| `Qwen/Qwen3.5-27B` | `bf16` | `tpu-v7x` | `vllm-torchtpu 0.33.0` | 0.06146 / 0.00612 (>0.02) | `builtin-triage-10` (10) | 100.0% | 0.00001 | 0.0030 | 0.00% |
+| `jaredpalmer/kev-27b` | `bf16` | `nvidia-b200` | `flide 0.1.22` | 0.01122 / 0.00145 | `builtin-triage-10` (10) | 100.0% | 0.00014 | 0.0096 | 0.00% |
+| `jaredpalmer/kev-27b` | `bf16` | `tpu-v7x` | `flide-torchtpu 0.1.0` | 0.00771 / 0.00121 | `builtin-triage-10` (10) | 100.0% | 0.00014 | 0.0095 | 0.00% |
 
 ## State-Forking Efficiency (Bundled vs. Sum of Isolated `Q=1` Calls)
 

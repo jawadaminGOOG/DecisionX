@@ -19,15 +19,12 @@ from .schema import DecisionXResult
 from .workloads import WORKLOADS
 
 PALETTE = ["#059669", "#2563eb", "#ea580c", "#7c3aed", "#dc2626", "#0891b2"]
-MARKERS = ["o", "s", "D", "^", "v", "P"]
 
 
 def load_results(
     input_dir: Path,
     include_failed_gates: bool = False,
     certified_only: bool = False,
-    max_tvd_override: float | None = None,
-    mean_tvd_override: float = 0.005,
 ) -> list[DecisionXResult]:
     """Recursively load DecisionX JSON artifacts, filtering by hard gates by default."""
     loaded: list[DecisionXResult] = []
@@ -39,29 +36,6 @@ def load_results(
             item = DecisionXResult.model_validate(raw)
         except Exception:
             continue
-        if max_tvd_override is not None and item.gates.exactness is not None:
-            ex = item.gates.exactness
-            re_ok = (
-                ex.max_tvd < max_tvd_override
-                and ex.mean_tvd < mean_tvd_override
-                and ex.top1_moved_count == 0
-                and ex.correlated_key_nonfinite_count == 0
-            )
-            item = item.model_copy(
-                update={
-                    "gates": item.gates.model_copy(
-                        update={
-                            "exactness": ex.model_copy(
-                                update={
-                                    "tvd_threshold": max_tvd_override,
-                                    "mean_tvd_threshold": mean_tvd_override,
-                                    "passed": re_ok,
-                                }
-                            )
-                        }
-                    )
-                }
-            )
         if certified_only and item.certification_tier != "certified":
             continue
         if not include_failed_gates and not item.gates.all_hard_gates_pass:
@@ -243,17 +217,6 @@ def _tp_tag(r: DecisionXResult) -> tuple[int, str]:
     if r.parallelism.dp == 1:
         return (r.parallelism.tp, f"TP={r.parallelism.tp}")
     return (r.parallelism.tp, f"TP={r.parallelism.tp} DP={r.parallelism.dp}")
-
-
-def _load_label(r: DecisionXResult) -> str:
-    if r.workload.mode == "open_loop" and r.workload.arrival_rate_rps is not None:
-        return f"λ={r.workload.arrival_rate_rps:g}"
-    return f"c={r.workload.concurrency}"
-
-
-def _point_label(r: DecisionXResult) -> str:
-    _, par = _tp_tag(r)
-    return f"{par} {_load_label(r)}"
 
 
 def _style_axes(ax, dark: bool) -> None:
@@ -569,7 +532,12 @@ def plot_pareto_charts(results: list[DecisionXResult], out_dir: Path) -> list[Pa
                     col = stack_colors[sk]
                     lbl = _short_stack_label(accel, eng, ver)
                     if not all(r.gates.all_hard_gates_pass for r in srows):
-                        lbl += " [>0.02 TVD]"
+                        ex_thrs = [
+                            r.gates.exactness.tvd_threshold
+                            for r in srows
+                            if r.gates.exactness is not None and not r.gates.exactness.passed
+                        ]
+                        lbl += f" [TVD > {ex_thrs[0]:g}]" if ex_thrs else " [Experimental]"
                     if sk not in seen_stacks:
                         seen_stacks.add(sk)
                         stack_handles.append(

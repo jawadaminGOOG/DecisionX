@@ -112,17 +112,19 @@ async def _run_closed_loop_point(
     dispatched = 0
     target_min_req = max(min_requests, concurrency * 4)
 
-    # Pre-generate initial unique batch; generate more unique bundles dynamically if min_duration_sec > 0
+    # Pre-generate initial unique batch; spawn disjoint child seeds dynamically if min_duration_sec > 0
+    extra_seq = np.random.SeedSequence(point_seed)
     bundles = generate_workload_bundles(defn, num_requests=target_min_req, seed=point_seed, corpus=provider)
     next_idx = 0
 
     def _next_bundle() -> DecisionBundle:
         nonlocal next_idx, bundles
         if next_idx >= len(bundles):
+            extra_seed = int(extra_seq.spawn(1)[0].generate_state(1, dtype=np.uint32)[0])
             extra = generate_workload_bundles(
                 defn,
                 num_requests=max(concurrency * 4, 16),
-                seed=point_seed + 50_000 + next_idx,
+                seed=extra_seed,
                 corpus=provider,
             )
             bundles.extend(extra)
@@ -280,15 +282,25 @@ async def run_benchmark_sweep(
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    for trial_id in range(1, max(1, trials) + 1):
-        for wl_idx, wl_name in enumerate(workloads):
+    root_seq = np.random.SeedSequence(seed)
+    trial_seqs = root_seq.spawn(max(1, trials))
+
+    for trial_id, trial_seq in enumerate(trial_seqs, 1):
+        wl_seqs = trial_seq.spawn(len(workloads))
+        for wl_name, wl_seq in zip(workloads, wl_seqs):
             defn = resolve_workload(wl_name)
-            # Disjoint warmup dataset (never shares a seed or context with any measured point)
-            warmup_seed = seed + 900_000 + trial_id * 10_000 + wl_idx * 1000
+            # Disjoint SeedSequence streams for warmup vs. every measured operating point
+            pt_seqs = wl_seq.spawn(1 + len(sweep_points))
+            warmup_seed = int(pt_seqs[0].generate_state(1, dtype=np.uint32)[0])
+            max_warm = max(
+                warmup_requests,
+                len(endpoints),
+                max((c for c, _ in sweep_points), default=1) if not open_loop else 1,
+            )
             warmup_bundles = (
                 generate_workload_bundles(
                     defn,
-                    num_requests=max(warmup_requests, len(endpoints)),
+                    num_requests=max_warm,
                     seed=warmup_seed,
                     corpus=provider,
                 )
@@ -296,8 +308,8 @@ async def run_benchmark_sweep(
                 else []
             )
 
-            for pt_idx, (conc, rate_rps) in enumerate(sweep_points):
-                point_seed = seed + trial_id * 100_000 + wl_idx * 10_000 + (pt_idx + 1) * 100
+            for (conc, rate_rps), pt_seq in zip(sweep_points, pt_seqs[1:]):
+                point_seed = int(pt_seq.generate_state(1, dtype=np.uint32)[0])
                 if open_loop and rate_rps is not None:
                     metrics, n_dispatched = await _run_open_loop_point(
                         endpoints=endpoints,
@@ -306,7 +318,7 @@ async def run_benchmark_sweep(
                         defn=defn,
                         provider=provider,
                         point_seed=point_seed,
-                        warmup_bundles=warmup_bundles if pt_idx == 0 else [],
+                        warmup_bundles=warmup_bundles[: max(warmup_requests, len(endpoints))] if warmup_bundles else [],
                         arrival_rate_rps=rate_rps,
                         min_requests=min_requests,
                         min_duration_sec=min_duration_sec,
@@ -318,6 +330,7 @@ async def run_benchmark_sweep(
                     mode_name = "open_loop"
                     mode_tag = f"rps{str(rate_rps).replace('.', 'p')}"
                 else:
+                    pt_warm = warmup_bundles[: max(warmup_requests, len(endpoints), conc)] if warmup_bundles else []
                     metrics, n_dispatched = await _run_closed_loop_point(
                         endpoints=endpoints,
                         adapter=adapter,
@@ -325,7 +338,7 @@ async def run_benchmark_sweep(
                         defn=defn,
                         provider=provider,
                         point_seed=point_seed,
-                        warmup_bundles=warmup_bundles if pt_idx == 0 else [],
+                        warmup_bundles=pt_warm,
                         concurrency=conc,
                         min_requests=min_requests,
                         min_duration_sec=min_duration_sec,

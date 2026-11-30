@@ -98,6 +98,19 @@ def test_sglang_decisions_adapter_roundtrip():
     assert len(parsed.probabilities) == 5
     assert parsed.probabilities["noul_00"]["true"] == pytest.approx(0.91)
 
+    # Reject mismatched choice option keys on /v1/decisions too
+    from decisionx.adapters.base import CanonicalQuestion, DecisionBundle
+    cb = DecisionBundle(
+        bundle_id="sg_choice",
+        context="ctx",
+        questions=[CanonicalQuestion("c1", "choice", "pick", criteria={"a": "A", "b": "B"})],
+    )
+    with pytest.raises(ValueError, match="Option key mismatch"):
+        adapter.parse_response(
+            {"answers": [{"type": "choice", "name": "c1", "probabilities": {"a": 0.5, "wrong": 0.5}}]},
+            cb,
+        )
+
 
 def test_nonfinite_probability_rejected():
     from decisionx.adapters.base import CanonicalQuestion, DecisionBundle

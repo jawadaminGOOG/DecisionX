@@ -47,9 +47,9 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 ### Primary Axes & Mandatory Certification Gates
 - **Pareto Axes:** **p95 time to decision (ms, lower is better)** vs. **Decisions / sec / physical chip (higher is better)**, separated cleanly by precision (`BF16` vs. `FP8`) and engine version.
 - **Serving Modes:** Supports both **Online (open-loop Poisson arrivals, `--arrival-rates`)** and **Offline / Saturation (closed-loop `--conc-list` with `--min-duration-sec` and `--trials`)**, using strictly disjoint seeds for warmup and every measured point to eliminate unintentional prefix-cache reuse.
-- **Gate 1 — Reliability & Wire Validity:** `0` failed, timed-out, non-finite, unnormalized, or key-mismatched responses across every operating point.
-- **Gate 2 — Non-Bypassable Branch-Isolation Exactness & State-Forking Efficiency:** Across all DP replicas, bundled multi-question probabilities must match isolated single-question evaluation at the same precision (**`max TVD < 0.02`**, **`mean TVD < 0.005`**, **`0` confident top-1 flips**, **`0` correlated-key stress failures**). Missing exactness (`--skip-verify`) automatically fails hard gates. Also reports measured **State-Forking Efficiency** vs. theoretical token-work reduction.
-- **Gate 3 — Companion Calibration & Trusted BF16 Reference Check:** Publishes `Accuracy`, `Brier Score`, `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` on labeled public suites (`hotchpotch/S1MB-english-v1` binary, choice, and ordinal score), with optional `--reference-calibration` gating against a trusted BF16 baseline.
+- **Reliability & Wire Validity:** `0` failed, timed-out, non-finite, unnormalized, or key-mismatched responses across every operating point.
+- **Gate 1 — Non-Bypassable Branch-Isolation Exactness & State-Forking Efficiency:** Across all DP replicas, bundled multi-question probabilities must match isolated single-question evaluation at the same precision (**`max TVD < 0.02`**, **`mean TVD < 0.005`**, **`0` confident top-1 flips**, **`0` correlated-key stress errors**). Missing exactness (`--skip-verify`) keeps runs out of default verified plots. Also reports measured **State-Forking Efficiency** vs. theoretical token-work reduction.
+- **Gate 2 — Companion Calibration & Trusted BF16 Reference Check:** Publishes `Accuracy`, `Brier Score`, `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` on labeled public suites (`hotchpotch/S1MB-english-v1` binary, choice, and ordinal score), with optional `--reference-calibration` gating against a trusted BF16 baseline.
 
 ---
 
@@ -72,17 +72,20 @@ Live multi-hardware, multi-engine `DecisionX v0.1` integration results (`228` ha
   <img alt="DecisionX Engine Comparison — Qwen/Qwen3.5-27B (BF16): Flide vs. vLLM 0.34.0" src="./results/v0.1-reference/charts/decisionx_Qwen_Qwen3_5-27B_bf16_light.png" width="100%">
 </picture>
 
-- **Cross-silicon `S1MB` (`n=100`) calibration parity:** `jaredpalmer/kev-27b` (BF16) scores **`99.0%` accuracy / `0.0231` Brier** on Cloud TPU v7x (`flide-torchtpu`) vs. **`99.0%` accuracy / `0.0230` Brier** on NVIDIA B200 (`flide 0.1.22`); `OmniJev/OneJev1.6-4B` (BF16) scores **`91.0%` / `0.1172` Brier** on TPU v7x vs. **`91.0%` / `0.1179` Brier** on B200 — with Gate 1 passing (`max TVD = 0.0063–0.0128`) on both accelerators.
-- **Long-context W3 (16k/20Q) parity & state-forking efficiency:** Cloud TPU v7x (`flide-torchtpu`) reaches **`84–87%` of NVIDIA B200 per-chip throughput on W3** (`20.4` vs `24.2` dec/s/chip on `kev-27b`; `89.6` vs `103.2` on `OneJev1.6-4B`), achieving **`16.3x–18.1x`** measured state-forking speedup over isolated `Q=1` evaluation (`93–104%` of theoretical token-work reduction).
-- **Real 2×2 `Flide` vs. `vLLM` baseline (`Qwen/Qwen3.5-27B`, `/v1/systemone`, APC ON):** On NVIDIA B200, `Flide 0.1.22` beats `vLLM 0.34.0` by **`1.67x`** (W1), **`3.11x`** (W2), and **`1.56x`** (W3). On Cloud TPU v7x, `flide-torchtpu 0.1.0` beats `vllm-torchtpu 0.33.0` (`TP=2 DP=4`, with our `logprob_token_ids` gather fix) by **`2.15x`** (W1: `42.4` vs `19.7` d/s/c), **`4.28x`** (W2: `38.7` vs `9.05` d/s/c), and **`5.61x`** (W3: `20.3` vs `3.62` d/s/c) — and outperforms B200 `vLLM 0.34.0` per chip by **`1.86x`** (W2) and **`1.37x`** (W3).
-- **Gate 1 catches live FP8 drift identically across accelerators:** Dynamic per-token FP8 (`--quantize fp8`) triggered Gate 1 on both TPU v7x (`max TVD = 0.0277`) and B200 (`max TVD = 0.0321–0.0401`) and was automatically excluded from certified BF16 frontiers.
+- **Cross-silicon `S1MB` (`n=100`) calibration parity:** `jaredpalmer/kev-27b` (BF16) scores **`99.0%` accuracy / `0.0231` Brier** on Cloud TPU v7x (`flide-torchtpu`) vs. **`99.0%` accuracy / `0.0230` Brier** on NVIDIA B200 (`flide 0.1.22`); `OmniJev/OneJev1.6-4B` (BF16) scores **`91.0%` / `0.1172` Brier** on TPU v7x vs. **`91.0%` / `0.1179` Brier** on B200 — all within Gate 1 (`max TVD = 0.0063–0.0128`) on both accelerators.[^1]
+- **Long-context W3 (16k/20Q) parity & state-forking speedup:** Cloud TPU v7x (`flide-torchtpu`) reaches **`84–87%` of NVIDIA B200 per-chip throughput on W3** (`20.4` vs `24.2` dec/s/chip on `kev-27b`; `89.6` vs `103.2` on `OneJev1.6-4B`), achieving **`16.3x–18.1x`** measured state-forking speedup over isolated `Q=1` evaluation.
+- **2×2 `Flide` vs. `vLLM` cross-engine comparison (`Qwen/Qwen3.5-27B`, `/v1/systemone`, APC ON):**[^2] On NVIDIA B200, `Flide 0.1.22` runs at **`1.67x`** (W1), **`3.11x`** (W2), and **`1.56x`** (W3) over `vLLM 0.34.0`. On Cloud TPU v7x, `flide-torchtpu 0.1.0` runs at **`2.15x`** (W1: `42.4` vs `19.7` d/s/c), **`4.28x`** (W2: `38.7` vs `9.05` d/s/c), and **`5.60x`** (W3: `20.3` vs `3.62` d/s/c) over `vllm-torchtpu 0.33.0` (`TP=2 DP=4`, with [vllm-torchtpu#3922](https://github.com/vllm-project/vllm-torchtpu/pull/3922)) — and **`1.86x`** (W2) / **`1.37x`** (W3) over B200 `vLLM 0.34.0` per chip.
+- **Gate 1 catches live FP8 drift identically across accelerators:** Dynamic per-token FP8 (`--quantize fp8`) exceeded the `0.02` Gate 1 threshold on both TPU v7x (`max TVD = 0.0277`) and B200 (`max TVD = 0.0321–0.0401`) and stays excluded from verified BF16 frontiers.
+
+[^1]: Reference points used `trials=1`, `32–128` requests/point, and `builtin-public-prose` (12 synthetic paragraphs, exact model tokenization); TPU runs used `flide-tpu serve-dist`. See [results/v0.1-reference/README.md](results/v0.1-reference/README.md) for details.
+[^2]: Experimental cross-engine track: all four `Qwen/Qwen3.5-27B` `/v1/systemone` stacks measured bundled-vs-isolated `max TVD` in `0.023–0.061` (above the `0.02` Gate 1 threshold) with `100%` `builtin-triage-10` smoke accuracy; layout/concurrency sweeps differed (`vllm-torchtpu` `TP=2 DP=4` vs. `flide-torchtpu` `TP=1 DP=8`; B200 `vLLM` swept to `c=16` vs. `c=32` on Flide).
 
 ## Quick Start
 
 ```bash
 pip install -e ".[dev]"
 
-# 1. Verify branch-isolation exactness (TVD < 0.01) and calibration
+# 1. Verify branch-isolation exactness (TVD < 0.02) and calibration
 decisionx verify \
   --base-url http://127.0.0.1:8000 \
   --adapter systemone \

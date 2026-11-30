@@ -72,7 +72,12 @@ class SGLangDecisionsAdapter(DecisionAdapter):
                     raise ValueError(f"Non-finite probability for {q.qid}: {p_true}")
                 probs_out[q.qid] = _validate_probs(q.qid, {"false": 1.0 - p_true, "true": p_true})
             elif "probabilities" in ans and isinstance(ans["probabilities"], dict):
-                probs_out[q.qid] = _validate_probs(q.qid, ans["probabilities"])
+                expected_keys: set[str] | None = None
+                if q.qtype == "choice" and isinstance(q.criteria, dict):
+                    expected_keys = set(q.criteria.keys())
+                elif q.qtype == "score" and isinstance(q.criteria, list):
+                    expected_keys = {str(i) for i in range(len(q.criteria))}
+                probs_out[q.qid] = _validate_probs(q.qid, ans["probabilities"], expected_keys=expected_keys)
             else:
                 raise ValueError(f"Unrecognized /v1/decisions answer structure for '{q.qid}': {ans}")
 

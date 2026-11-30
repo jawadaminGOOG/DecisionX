@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # DecisionX v1 Integration Test — NVIDIA B200 (or H100/H200) via OmniJev/Flide.
 #
-# Runs Gate 1 (same-precision bundled-vs-isolated TVD < 0.01), Gate 2 (calibration),
+# Runs Gate 1 (same-precision bundled-vs-isolated TVD < 0.02), Gate 2 (calibration),
 # and full W1/W2/W3 concurrency ladder sweeps for OneJev1.6-4B and kev-27b.
 #
 # Usage:

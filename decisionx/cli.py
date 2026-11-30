@@ -100,8 +100,6 @@ def _build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--out-dir", type=Path, required=True)
     pp.add_argument("--include-failed-gates", action="store_true")
     pp.add_argument("--certified-only", action="store_true")
-    pp.add_argument("--max-tvd-override", type=float, default=None, help="Re-evaluate raw artifact Gate 1 metrics against a specific max TVD threshold")
-    pp.add_argument("--mean-tvd-override", type=float, default=0.005)
 
     # schema
     sub.add_parser("schema", help="Print the canonical DecisionX v0.1 JSON Schema")
@@ -272,8 +270,6 @@ def main(argv: list[str] | None = None) -> int:
             args.input_dir,
             include_failed_gates=args.include_failed_gates,
             certified_only=args.certified_only,
-            max_tvd_override=args.max_tvd_override,
-            mean_tvd_override=args.mean_tvd_override,
         )
         if not results:
             print(f"No valid DecisionX results found under {args.input_dir}", file=sys.stderr)
