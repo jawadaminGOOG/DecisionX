@@ -84,7 +84,7 @@ async def test_end_to_end_bench_and_plot(tmp_path: Path):
     assert (out_dir / "summary.csv").exists()
     assert (out_dir / "CALIBRATION.md").exists()
     assert "State-Forking Efficiency" in (out_dir / "CALIBRATION.md").read_text()
-    assert len(charts) == 2  # light + dark for (kev-27b, bf16)
+    assert len(charts) == 4  # bar summary + pareto (light + dark) for (kev-27b, bf16)
     assert all(p.stat().st_size > 10_000 for p in charts)
 
 

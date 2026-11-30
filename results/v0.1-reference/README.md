@@ -7,18 +7,28 @@
 
 ---
 
-## 1. Verified BF16 Empirical Pareto Frontier — `jaredpalmer/kev-27b`
+## 1. Verified BF16 Results — `jaredpalmer/kev-27b`
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
-  <img alt="DecisionX Empirical Pareto Frontier — jaredpalmer/kev-27b (BF16)" src="./charts/decisionx_jaredpalmer_kev-27b_bf16_light.png" width="100%">
+  <img alt="DecisionX Summary — jaredpalmer/kev-27b (BF16)" src="./charts/decisionx_jaredpalmer_kev-27b_bf16_light.png" width="100%">
 </picture>
 
-## 2. Verified BF16 Empirical Pareto Frontier — `OmniJev/OneJev1.6-4B`
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_jaredpalmer_kev-27b_bf16_pareto_dark.png">
+  <img alt="DecisionX Pareto Frontier — jaredpalmer/kev-27b (BF16)" src="./charts/decisionx_jaredpalmer_kev-27b_bf16_pareto_light.png" width="100%">
+</picture>
+
+## 2. Verified BF16 Results — `OmniJev/OneJev1.6-4B`
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_OmniJev_OneJev1_6-4B_bf16_dark.png">
-  <img alt="DecisionX Empirical Pareto Frontier — OmniJev/OneJev1.6-4B (BF16)" src="./charts/decisionx_OmniJev_OneJev1_6-4B_bf16_light.png" width="100%">
+  <img alt="DecisionX Summary — OmniJev/OneJev1.6-4B (BF16)" src="./charts/decisionx_OmniJev_OneJev1_6-4B_bf16_light.png" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_OmniJev_OneJev1_6-4B_bf16_pareto_dark.png">
+  <img alt="DecisionX Pareto Frontier — OmniJev/OneJev1.6-4B (BF16)" src="./charts/decisionx_OmniJev_OneJev1_6-4B_bf16_pareto_light.png" width="100%">
 </picture>
 
 ## 3. Cross-Engine `/v1/systemone` Comparison — `Qwen/Qwen3.5-27B` (`Flide` vs. `vLLM`)
@@ -26,6 +36,11 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_Qwen_Qwen3_5-27B_bf16_dark.png">
   <img alt="DecisionX Engine Comparison — Qwen/Qwen3.5-27B (BF16)" src="./charts/decisionx_Qwen_Qwen3_5-27B_bf16_light.png" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./charts/decisionx_Qwen_Qwen3_5-27B_bf16_pareto_dark.png">
+  <img alt="DecisionX Pareto Frontier — Qwen/Qwen3.5-27B (BF16)" src="./charts/decisionx_Qwen_Qwen3_5-27B_bf16_pareto_light.png" width="100%">
 </picture>
 
 ---
