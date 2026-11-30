@@ -31,7 +31,7 @@ Adds an opt-in, experimental `DecisionX` benchmark track under `experimental/dec
 <details>
 <summary>AI model disclosure</summary>
 
-- Model/version: Gemini-family coding model (exact model version identifier not exposed by the host runtime and could not be verified)
+- Model/version: `gemini-4-neon` (Gemini 4 Neon)
 - Role: Assisted with DecisionX CLI implementation, chart plotting, wrapper scripts, and documentation; all live GPU/TPU cluster runs and result checks were executed against real hardware.
 
 </details>
@@ -64,7 +64,7 @@ Adds an opt-in, experimental `DecisionX` benchmark track under `experimental/dec
 本 PR 在 `experimental/decisionx/` 下新增面向原生 System-One 决策模型（如 `jaredpalmer/kev-27b`、`OmniJev/OneJev1.6-4B`，以及通过 `/v1/systemone` 进行的实验性 `Qwen/Qwen3.5-27B` 跨引擎对比）的实验性 `DecisionX` 基准测试轨道。由于 System-One 决策模型零自回归解码，传统 `tok/s/user` 指标不适用。DecisionX 通过实证非支配 Pareto 前沿（**p95 决策延迟** vs **每物理芯片每秒决策数**）、同精度分支隔离门控（`max TVD < 0.02`、`mean TVD < 0.005`、零 top-1 翻转）、状态分叉加速比及公开 `S1MB` 校准表，实现跨 GPU 与 TPU 的对比。
 
 - **改动类型：** 新功能（实验性轨道，不修改现有 InferenceX 矩阵配置或 `perf-changelog.yaml`）。
-- **AI 模型使用说明：** 使用 Gemini 系列编码模型辅助编写 CLI、绘图脚本与文档（运行环境未暴露精确模型版本号，无法核实具体版本标识）；所有 GPU/TPU 实测均在真实硬件上运行验证。
+- **AI 模型使用说明：** 使用 `gemini-4-neon`（Gemini 4 Neon）辅助编写 CLI、绘图脚本与文档；所有 GPU/TPU 实测均在真实硬件上运行验证。
 - **端到端实测参考（228 个 NVIDIA B200 与 Cloud TPU v7x 实测点，详见 [summary.csv](https://github.com/jawadaminGOOG/DecisionX/blob/main/results/v0.1-reference/summary.csv) 与 [CALIBRATION.md](https://github.com/jawadaminGOOG/DecisionX/blob/main/results/v0.1-reference/CALIBRATION.md)）：**
   - `jaredpalmer/kev-27b`（BF16）：B200（`flide 0.1.22`）与 TPU v7x（`flide-torchtpu 0.1.0`）在 `S1MB (n=100)` 均达 `99.0%`（Brier `0.0230` vs `0.0231`），W3 吞吐分别为 `24.2` 与 `20.4` d/s/c。
   - `OmniJev/OneJev1.6-4B`（BF16）：两者 `S1MB (n=100)` 均为 `91.0%`（Brier `0.1179` vs `0.1172`），W3 吞吐分别为 `103.2` 与 `89.6` d/s/c。
