@@ -172,7 +172,7 @@ async def test_http_500_fails_reliability_gate_and_seed_sequence_disjoint(tmp_pa
             hardware=HardwareSpec(accelerator="tpu-v7x", physical_chips=1.0),
             engine=EngineSpec(name="mock", version="0.1", adapter="systemone"),
             model=ModelSpec(id="mock-model", precision="bf16"),
-            parallelism=ParallelismSpec(tp=1, dp=1),
+            parallelism=ParallelismSpec(tp=2, dp=1),
             workloads=["W1"],
             conc_list=[1, 2],
             min_requests=4,

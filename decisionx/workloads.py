@@ -246,6 +246,21 @@ _SCORE_TEMPLATES: tuple[tuple[str, list[str]], ...] = (
 )
 
 
+_TOKENS_PER_WORD_ESTIMATE = 1.33
+_OVERSAMPLE_FACTOR = 1.5
+
+
+def resolve_hf_dataset_revision(repo_id: str) -> str | None:
+    """Best-effort lookup of the current Hugging Face dataset commit SHA (returns None if offline)."""
+    try:
+        from huggingface_hub import HfApi
+
+        sha = HfApi().dataset_info(repo_id).sha
+        return str(sha) if sha else None
+    except Exception:
+        return None
+
+
 class PublicCorpusProvider:
     """Loads public real-text passages from Hugging Face datasets or built-in public-domain prose."""
 
@@ -254,15 +269,27 @@ class PublicCorpusProvider:
         corpus_source: str = "builtin-public-prose",
         tokenizer_name: str | None = None,
         max_docs: int = 256,
+        corpus_revision: str | None = None,
     ) -> None:
-        self.corpus_source = corpus_source
+        base_source = corpus_source
+        resolved_rev = corpus_revision
+        if "@" in corpus_source and corpus_source != "builtin-public-prose":
+            base_source, inline_rev = corpus_source.rsplit("@", 1)
+            if resolved_rev is None and inline_rev.strip():
+                resolved_rev = inline_rev.strip()
+        self.corpus_source = base_source
+        self.corpus_revision = resolved_rev
         self.tokenizer_name = tokenizer_name
         self.paragraphs: list[str] = list(_BUILTIN_PUBLIC_PARAGRAPHS)
         self._encode: Callable[[str], list[int]] | None = None
         self._decode: Callable[[list[int]], str] | None = None
 
-        if corpus_source != "builtin-public-prose":
-            self.paragraphs = self._load_hf_corpus(corpus_source, max_docs=max_docs)
+        if self.corpus_source != "builtin-public-prose":
+            if self.corpus_revision is None:
+                self.corpus_revision = resolve_hf_dataset_revision(self.corpus_source.split(":", 1)[0])
+            self.paragraphs = self._load_hf_corpus(
+                self.corpus_source, max_docs=max_docs, revision=self.corpus_revision
+            )
 
         if tokenizer_name:
             loaded = False
@@ -295,15 +322,33 @@ class PublicCorpusProvider:
         return self._encode is not None and self._decode is not None
 
     @staticmethod
-    def _load_hf_corpus(corpus_source: str, max_docs: int = 256) -> list[str]:
+    def _load_hf_corpus(
+        corpus_source: str,
+        max_docs: int = 256,
+        revision: str | None = None,
+    ) -> list[str]:
         from datasets import load_dataset
 
-        # Format: "repo_id" or "repo_id:config_name" (e.g., "HuggingFaceFW/fineweb-edu:sample-10BT")
-        if ":" in corpus_source:
-            repo_id, config_name = corpus_source.split(":", 1)
-            ds = load_dataset(repo_id, config_name, split="train", streaming=True)
+        # Format: "repo_id[@rev]" or "repo_id:config_name[@rev]" (e.g., "HuggingFaceFW/fineweb-edu:sample-10BT")
+        src = corpus_source
+        rev = revision
+        if "@" in src:
+            src, inline_rev = src.rsplit("@", 1)
+            if rev is None and inline_rev.strip():
+                rev = inline_rev.strip()
+
+        if rev is None:
+            rev = resolve_hf_dataset_revision(src.split(":", 1)[0])
+
+        load_kwargs: dict[str, object] = {"split": "train", "streaming": True}
+        if rev is not None:
+            load_kwargs["revision"] = rev
+
+        if ":" in src:
+            repo_id, config_name = src.split(":", 1)
+            ds = load_dataset(repo_id, config_name, **load_kwargs)
         else:
-            ds = load_dataset(corpus_source, split="train", streaming=True)
+            ds = load_dataset(src, **load_kwargs)
         docs: list[str] = []
         for row in ds:
             text = (row.get("text") or row.get("content") or "").strip()
@@ -320,8 +365,8 @@ class PublicCorpusProvider:
         rng = random.Random(seed * 1_000_003 + request_idx * 97_531)
         header = f"[Record {request_idx:05d} | Hash {hashlib.sha256(f'{seed}:{request_idx}'.encode()).hexdigest()[:12]}]\n"
         chunks = [header]
-        # Approximate ~1.35 tokens per whitespace word when offline; oversample then slice cleanly
-        approx_words_needed = int(target_tokens * 1.15) + 64
+        # Unified ~1.33 tokens/word estimate with explicit oversampling factor to avoid O(N^2) re-tokenization
+        approx_words_needed = int((target_tokens / _TOKENS_PER_WORD_ESTIMATE) * _OVERSAMPLE_FACTOR) + 64
         word_count = len(header.split())
         para_idx = rng.randrange(len(self.paragraphs))
         while word_count < approx_words_needed:
@@ -342,9 +387,9 @@ class PublicCorpusProvider:
                 ids = self._encode(joined)
             return self._decode(ids[:target_tokens])
 
-        # Deterministic word-level slice calibrated to ~1.33 tokens/word when tokenizer is not installed
+        # Deterministic word-level slice calibrated to the same _TOKENS_PER_WORD_ESTIMATE when offline
         words = joined.split()
-        target_words = max(16, int(round(target_tokens / 1.33)))
+        target_words = max(16, int(round(target_tokens / _TOKENS_PER_WORD_ESTIMATE)))
         return " ".join(words[:target_words])
 
 

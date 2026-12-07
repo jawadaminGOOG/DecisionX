@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +14,7 @@ import aiohttp
 from .adapters.base import CanonicalQuestion, CanonicalResponse, DecisionAdapter, DecisionBundle
 from .schema import (
     CalibrationResult,
+    CrossEndpointParityResult,
     ExactnessGateResult,
     ReferenceQualityResult,
     StateForkingEfficiency,
@@ -20,10 +23,25 @@ from .workloads import (
     PublicCorpusProvider,
     generate_correlated_key_stress_bundles,
     generate_workload_bundles,
+    resolve_hf_dataset_revision,
     resolve_workload,
 )
 
 TOP1_TIE_MARGIN = 0.05
+_RECORD_HEADER_RE = re.compile(r"^(\[Record \d{5} \| Hash )([0-9a-f]{12})(\])")
+
+
+def _salt_context_in_place(context: str, salt_key: str) -> str:
+    """Bust APC at position 0 by mutating the 12-hex record hash in place (zero added tokens)."""
+    m = _RECORD_HEADER_RE.match(context)
+    if m is not None:
+        orig_hash = m.group(2)
+        new_hash = hashlib.sha256(f"cold:{salt_key}:{orig_hash}".encode()).hexdigest()[:12]
+        if new_hash == orig_hash:
+            new_hash = f"{(int(orig_hash, 16) ^ 1):012x}"
+        return f"{m.group(1)}{new_hash}{m.group(3)}{context[m.end():]}"
+    short = hashlib.sha256(salt_key.encode()).hexdigest()[:8]
+    return f"[ColdProbe {short}] {context}"
 
 
 def total_variation_distance(p: dict[str, float], q: dict[str, float]) -> float:
@@ -76,11 +94,14 @@ async def run_exactness_gate(
     timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
     extra_urls: list[str] | None = None,
+    measure_cold_forking: bool = True,
 ) -> ExactnessGateResult:
     """Gate 1: Compare bundled multi-question calls against isolated single-question calls at the same precision.
 
-    Also measures end-to-end state-forking efficiency (bundled vs. sum of isolated latencies) and
-    spot-checks all additional DP replica endpoints when `extra_urls` is provided.
+    Isolated Q=1 calls for Gate 1 TVD exactness ALWAYS use the exact unsalted `bundle.context` so
+    probabilities remain apples-to-apples. When `measure_cold_forking=True`, a separate timing-only
+    pass with distinct salted contexts measures APC-busted cold state-forking latency and discards
+    the salted probabilities so they never touch Gate 1 TVD.
     """
     endpoint = adapter.resolve_url(base_url)
     extra_endpoints = [adapter.resolve_url(u) for u in (extra_urls or []) if u and u != base_url]
@@ -100,6 +121,7 @@ async def run_exactness_gate(
     nonfinite_stress = 0
     wl_bundled_ms: dict[str, list[float]] = {}
     wl_iso_sum_ms: dict[str, list[float]] = {}
+    wl_cold_iso_sum_ms: dict[str, list[float]] = {}
     wl_bundled_toks: dict[str, list[int]] = {}
     wl_iso_sum_toks: dict[str, list[int]] = {}
 
@@ -112,6 +134,7 @@ async def run_exactness_gate(
             bundled_probs = bundled_resp.probabilities
             bundled_ms = (loop.time() - t0) * 1000.0
 
+            # Pass 1: UNSALTED isolated Q=1 calls for exactness TVD (context == bundle.context)
             iso_sum_ms = 0.0
             iso_sum_toks = 0
             all_iso_have_toks = bundled_resp.input_tokens is not None and bundled_resp.input_tokens > 0
@@ -137,10 +160,27 @@ async def run_exactness_gate(
                 if top1_moved(p_ref, p_bun):
                     moved_count += 1
 
+            # Pass 2: Separate timing-only APC-busted cold Q=1 probe (salted contexts; probs discarded)
+            cold_iso_sum_ms: float | None = None
+            if measure_cold_forking:
+                cold_sum = 0.0
+                for q in bundle.questions:
+                    cold_bundle = DecisionBundle(
+                        bundle_id=f"{bundle.bundle_id}_cold_iso_{q.qid}",
+                        context=_salt_context_in_place(bundle.context, f"{b_idx}:{q.qid}"),
+                        questions=[q],
+                    )
+                    t_cold = loop.time()
+                    await _post_bundle(session, endpoint, adapter, model, cold_bundle, headers=headers)
+                    cold_sum += (loop.time() - t_cold) * 1000.0
+                cold_iso_sum_ms = cold_sum
+
             wid = str(bundle.metadata.get("workload_id") or "")
             if wid:
                 wl_bundled_ms.setdefault(wid, []).append(bundled_ms)
                 wl_iso_sum_ms.setdefault(wid, []).append(iso_sum_ms)
+                if cold_iso_sum_ms is not None:
+                    wl_cold_iso_sum_ms.setdefault(wid, []).append(cold_iso_sum_ms)
                 if all_iso_have_toks and bundled_resp.input_tokens is not None:
                     wl_bundled_toks.setdefault(wid, []).append(int(bundled_resp.input_tokens))
                     wl_iso_sum_toks.setdefault(wid, []).append(iso_sum_toks)
@@ -194,17 +234,37 @@ async def run_exactness_gate(
         i_mean = max(sum(i_slice) / len(i_slice), 1e-6)
         defn = resolve_workload(wid)
         q_cnt = defn.num_questions
-        # Prefer exact server-reported input token counts when available; fall back to analytical estimate
+        # Prefer exact server-reported input token counts when available; fall back when engines
+        # bill expanded per-question tokens (bundled_toks ~= iso_sum_toks) or omit usage.
         b_toks = wl_bundled_toks.get(wid, [])
         i_toks = wl_iso_sum_toks.get(wid, [])
+        est_branch = 128.0
+        analytical_theo = (q_cnt * (defn.context_tokens + est_branch)) / (defn.context_tokens + q_cnt * est_branch)
         if b_toks and len(b_toks) == len(i_toks):
             bt_slice = b_toks[1:] if len(b_toks) >= 2 else b_toks
             it_slice = i_toks[1:] if len(i_toks) >= 2 else i_toks
-            theo = (sum(it_slice) / len(it_slice)) / max(sum(bt_slice) / len(bt_slice), 1.0)
+            mean_bt = sum(bt_slice) / len(bt_slice)
+            mean_it = sum(it_slice) / len(it_slice)
+            if q_cnt > 1 and mean_bt >= 0.95 * mean_it:
+                est_forked = mean_it - (q_cnt - 1) * defn.context_tokens
+                if est_forked >= defn.context_tokens and (mean_it / est_forked) <= q_cnt:
+                    theo = mean_it / est_forked
+                else:
+                    theo = analytical_theo
+            else:
+                theo = mean_it / max(mean_bt, 1.0)
         else:
-            est_branch = 128.0
-            theo = (q_cnt * (defn.context_tokens + est_branch)) / (defn.context_tokens + q_cnt * est_branch)
+            theo = analytical_theo
+        theo = max(theo, 1.0)
         speedup = i_mean / b_mean
+        cold_times = wl_cold_iso_sum_ms.get(wid, [])
+        cold_mean: float | None = None
+        cold_speedup: float | None = None
+        if cold_times:
+            c_slice = cold_times[1:] if len(cold_times) >= 2 else cold_times
+            cold_mean = max(sum(c_slice) / len(c_slice), 1e-6)
+            cold_speedup = cold_mean / b_mean
+        eff_speedup = cold_speedup if cold_speedup is not None else speedup
         fork_stats.append(
             StateForkingEfficiency(
                 workload_id=wid,
@@ -213,7 +273,9 @@ async def run_exactness_gate(
                 isolated_sum_mean_ms=round(i_mean, 2),
                 measured_speedup=round(speedup, 3),
                 theoretical_token_reduction=round(theo, 3),
-                efficiency_ratio=round(speedup / max(theo, 1e-6), 3),
+                efficiency_ratio=round(eff_speedup / max(theo, 1e-6), 3),
+                cold_isolated_sum_ms=round(cold_mean, 2) if cold_mean is not None else None,
+                cold_state_forking_speedup=round(cold_speedup, 3) if cold_speedup is not None else None,
             )
         )
 
@@ -238,6 +300,91 @@ async def run_exactness_gate(
         mean_tvd_threshold=mean_tvd_threshold,
         replicas_checked=replicas_checked,
         state_forking=fork_stats,
+        passed=passed,
+    )
+
+
+async def run_cross_endpoint_parity(
+    base_url: str,
+    reference_url: str,
+    adapter: DecisionAdapter,
+    model: str,
+    reference_model: str | None = None,
+    workloads: tuple[str, ...] = ("W1-inline-triage", "W2-policy-audit"),
+    bundles_per_workload: int = 8,
+    tvd_threshold: float = 0.02,
+    mean_tvd_threshold: float = 0.005,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+    timeout_sec: float = 900.0,
+    headers: dict[str, str] | None = None,
+    reference_headers: dict[str, str] | None = None,
+) -> CrossEndpointParityResult:
+    """Compare bundled outputs from candidate `--base-url` directly against `--reference-url`."""
+    cand_ep = adapter.resolve_url(base_url)
+    ref_ep = adapter.resolve_url(reference_url)
+    ref_model = reference_model or model
+    provider = corpus or PublicCorpusProvider()
+
+    test_bundles: list[DecisionBundle] = []
+    for wl_idx, wl in enumerate(workloads):
+        test_bundles.extend(
+            generate_workload_bundles(
+                wl, num_requests=bundles_per_workload, seed=seed + 777 + wl_idx * 1000, corpus=provider
+            )
+        )
+
+    tvds: list[float] = []
+    max_diff = 0.0
+    moved_count = 0
+    nonfinite_count = 0
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
+        for bundle in test_bundles:
+            try:
+                cand_resp = await _post_bundle(session, cand_ep, adapter, model, bundle, headers=headers)
+                ref_resp = await _post_bundle(
+                    session, ref_ep, adapter, ref_model, bundle, headers=reference_headers or headers
+                )
+            except Exception:
+                nonfinite_count += 1
+                continue
+
+            for q in bundle.questions:
+                p_ref = ref_resp.probabilities[q.qid]
+                p_cand = cand_resp.probabilities[q.qid]
+                if not all(math.isfinite(v) for v in p_ref.values()) or not all(
+                    math.isfinite(v) for v in p_cand.values()
+                ):
+                    nonfinite_count += 1
+                    continue
+                tvd = total_variation_distance(p_ref, p_cand)
+                tvds.append(tvd)
+                max_diff = max(max_diff, max_abs_diff(p_ref, p_cand))
+                if top1_moved(p_ref, p_cand):
+                    moved_count += 1
+
+    max_tvd = max(tvds) if tvds else 0.0
+    mean_tvd = sum(tvds) / len(tvds) if tvds else 0.0
+    passed = (
+        len(tvds) > 0
+        and max_tvd < tvd_threshold
+        and mean_tvd < mean_tvd_threshold
+        and moved_count == 0
+        and nonfinite_count == 0
+    )
+
+    return CrossEndpointParityResult(
+        reference_url=reference_url,
+        num_bundles_checked=len(test_bundles),
+        num_questions_checked=len(tvds),
+        max_tvd=round(max_tvd, 6),
+        mean_tvd=round(mean_tvd, 6),
+        max_abs_diff=round(max_diff, 6),
+        top1_moved=moved_count,
+        nonfinite=nonfinite_count,
+        tvd_threshold=tvd_threshold,
+        mean_tvd_threshold=mean_tvd_threshold,
         passed=passed,
     )
 
@@ -418,24 +565,43 @@ DEFAULT_S1MB_CONFIGS = (
 )
 
 
-def load_calibration_cases(suite: str = "builtin-triage-10", limit: int = 100) -> list[LabeledCalibrationCase]:
+def _split_suite_revision(suite: str, revision: str | None) -> tuple[str, str | None]:
+    if "@" in suite and suite != "builtin-triage-10":
+        base, inline_rev = suite.rsplit("@", 1)
+        if revision is None and inline_rev.strip():
+            return base, inline_rev.strip()
+        return base, revision
+    return suite, revision
+
+
+def load_calibration_cases(
+    suite: str = "builtin-triage-10",
+    limit: int = 100,
+    revision: str | None = None,
+) -> list[LabeledCalibrationCase]:
     """Load labeled calibration cases from built-in suite or Hugging Face S1MB."""
-    if suite == "builtin-triage-10":
+    base_suite, resolved_rev = _split_suite_revision(suite, revision)
+    if base_suite == "builtin-triage-10":
         return list(BUILTIN_TRIAGE_CALIBRATION[:limit])
 
-    if suite == "s1mb" or suite.startswith("hotchpotch/S1MB-english-v1"):
+    if base_suite == "s1mb" or base_suite.startswith("hotchpotch/S1MB-english-v1"):
         from datasets import load_dataset
 
-        if ":" in suite:
-            _, cfg_part = suite.split(":", 1)
+        if ":" in base_suite:
+            _, cfg_part = base_suite.split(":", 1)
             configs = tuple(c.strip() for c in cfg_part.split(",") if c.strip())
         else:
             configs = DEFAULT_S1MB_CONFIGS
 
+        if resolved_rev is None:
+            resolved_rev = resolve_hf_dataset_revision("hotchpotch/S1MB-english-v1")
         cases: list[LabeledCalibrationCase] = []
         per_cfg = max(1, (limit + len(configs) - 1) // len(configs))
+        ds_kwargs: dict[str, Any] = {"split": "test"}
+        if resolved_rev is not None:
+            ds_kwargs["revision"] = resolved_rev
         for cfg in configs:
-            ds = load_dataset("hotchpotch/S1MB-english-v1", cfg, split="test")
+            ds = load_dataset("hotchpotch/S1MB-english-v1", cfg, **ds_kwargs)
             added = 0
             for idx, row in enumerate(ds):
                 if len(cases) >= limit or added >= per_cfg:
@@ -451,7 +617,7 @@ def load_calibration_cases(suite: str = "builtin-triage-10", limit: int = 100) -
 
     raise ValueError(
         f"Unsupported calibration suite '{suite}'. Supported: builtin-triage-10, "
-        "hotchpotch/S1MB-english-v1[:config1,config2]"
+        "hotchpotch/S1MB-english-v1[:config1,config2][@revision]"
     )
 
 
@@ -463,10 +629,14 @@ async def run_calibration_eval(
     limit: int = 100,
     timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
+    revision: str | None = None,
 ) -> CalibrationResult:
-    """Gate 2: Evaluate Accuracy, Brier score, ECE, NLL, and confident error rate on labeled public cases."""
+    """Gate 2: Evaluate Accuracy, symmetric [0,1] Brier score, ECE, NLL, and confident error rate."""
     endpoint = adapter.resolve_url(base_url)
-    cases = load_calibration_cases(suite=suite, limit=limit)
+    base_suite, resolved_rev = _split_suite_revision(suite, revision)
+    if resolved_rev is None and (base_suite == "s1mb" or base_suite.startswith("hotchpotch/S1MB-english-v1")):
+        resolved_rev = resolve_hf_dataset_revision("hotchpotch/S1MB-english-v1")
+    cases = load_calibration_cases(suite=base_suite, limit=limit, revision=resolved_rev)
 
     correct = 0
     brier_sum = 0.0
@@ -488,11 +658,13 @@ async def run_calibration_eval(
             p_true_label = float(probs.get(case.expected_label, 0.0))
             is_ok = pred == case.expected_label
 
-            # Multi-class / binary Brier score: sum_k (p_k - y_k)^2 (half for binary matches standard (p-y)^2)
-            if len(probs) == 2:
-                brier = (1.0 - p_true_label) ** 2
-            else:
-                brier = sum((p - (1.0 if k == case.expected_label else 0.0)) ** 2 for k, p in probs.items())
+            # Canonical symmetric [0, 1] Brier score: 0.5 * sum_k (p_k - y_k)^2.
+            # Equals (1 - p_true)^2 for binary (K=2) and stays strictly bounded in [0, 1] for all K.
+            all_keys = set(probs.keys()) | {case.expected_label}
+            brier = 0.5 * sum(
+                (float(probs.get(k, 0.0)) - (1.0 if k == case.expected_label else 0.0)) ** 2
+                for k in all_keys
+            )
 
             brier_sum += brier
             nll_sum += -math.log(max(p_true_label, 1e-12))
@@ -518,10 +690,12 @@ async def run_calibration_eval(
             ece += (len(idxs) / n) * abs(avg_a - avg_c)
 
     return CalibrationResult(
-        suite=suite,
+        suite=base_suite,
+        suite_revision=resolved_rev,
         num_cases=n,
         accuracy=round(correct / n, 5),
         brier_score=round(brier_sum / n, 5),
+        brier_formula="symmetric_0_1",
         ece=round(ece, 5),
         nll=round(nll_sum / n, 5),
         accuracy_at_0_9=round(hi_conf_correct / hi_conf_total, 5) if hi_conf_total > 0 else None,
@@ -537,6 +711,20 @@ def evaluate_reference_quality(
     max_brier_increase: float = 0.02,
 ) -> ReferenceQualityResult:
     """Compare candidate calibration against a trusted BF16 reference checkpoint evaluation."""
+    mismatches: list[str] = []
+    if candidate.suite != reference.suite:
+        mismatches.append(f"suite ({candidate.suite!r} vs {reference.suite!r})")
+    if candidate.num_cases != reference.num_cases:
+        mismatches.append(f"num_cases ({candidate.num_cases} vs {reference.num_cases})")
+    cand_formula = candidate.brier_formula or "legacy_v01"
+    ref_formula = reference.brier_formula or "legacy_v01"
+    if cand_formula != ref_formula:
+        mismatches.append(f"brier_formula ({cand_formula!r} vs {ref_formula!r})")
+    if mismatches:
+        raise ValueError(
+            f"Incompatible reference calibration comparison against '{reference_label}': "
+            + "; ".join(mismatches)
+        )
     acc_delta = candidate.accuracy - reference.accuracy
     brier_delta = candidate.brier_score - reference.brier_score
     passed = (acc_delta >= -max_accuracy_drop) and (brier_delta <= max_brier_increase)

@@ -1,6 +1,6 @@
 # RFC: DecisionX — An Open Systems and Pareto Benchmark Standard for Decision Models
 
-- **Status:** Draft v0.5 (Submitted alongside DecisionX v1 CLI and Cloud TPU v7x / NVIDIA B200 reference results)
+- **Status:** Draft v0.6 (Submitted alongside DecisionX v0.2 CLI, Cloud TPU v6e / H100 / RTX PRO 6000 results, and TPU v7x / B200 reference results)
 - **License:** Apache-2.0
 - **Disclaimer:** This is an independent, vendor-neutral open-source proposal and is not affiliated with any formal vendor benchmark program.
 
@@ -104,7 +104,7 @@ DecisionX cleanly separates **performance payloads** from **labeled accuracy eva
 3. **Two Complementary Serving Modes:** Inspired by established systems benchmarks without imposing application-specific SLAs, DecisionX supports both:
    - **Online Mode (Open-Loop Poisson Arrivals):** Dispatches requests on a Poisson arrival schedule across target arrival rates, eliminating coordinated omission so p95 and p99 latencies reflect true queueing behavior under bursty production traffic.
    - **Offline / Saturation Mode (Closed-Loop Concurrency Sweep):** Sweeps fixed concurrency ladders across minimum steady-state duration windows and repeated trials to measure peak sustained throughput and per-chip efficiency.
-4. **Accuracy and Calibration Validation (Labeled Public Suites):** Model quality is never measured on performance prompts. Instead, `decisionx verify` evaluates established labeled public suites—including binary, multiple-choice, and ordinal-scoring splits of **S1MB (System One Mosaic Benchmark)**—measuring agreement with S1MB target labels, Brier score, expected calibration error (ECE), negative log-likelihood, and high-confidence error rate. In v0.1, `decisionx bench` embeds a fast 10-case triage smoke check (`builtin-triage-10`) by default while full `S1MB (n=100)` runs via `decisionx verify` (S1MB-gated sweep certification is planned for v0.2).
+4. **Accuracy and Calibration Validation (Labeled Public Suites):** Model quality is never measured on performance prompts. Instead, `decisionx verify` evaluates established labeled public suites—including binary, multiple-choice, and ordinal-scoring splits of **S1MB (System One Mosaic Benchmark)**—measuring agreement with S1MB target labels, symmetric `[0, 1]` Brier score (`0.5 * sum_k (p_k - y_k)^2`, logged in `brier_formula="symmetric_0_1"`), expected calibration error (ECE), negative log-likelihood, and high-confidence error rate. In `decisionx/v0.2`, `certified` status requires exact tokenization plus full `S1MB (n >= 100)` calibration (while `builtin-triage-10` remains available for offline smoke checks and experimental runs).
 
 ### Layer 2: Empirical Pareto Selection and What an Infrastructure Engineer Gets Out of It
 
@@ -163,7 +163,7 @@ DecisionX separates **Certified** results from **Experimental** runs and enforce
    - To pass, every replica must show **zero confident top-1 prediction flips**, **zero non-finite stress outputs**, **mean Total Variation Distance below 0.005**, and **maximum Total Variation Distance below 0.02**.[^tvd] Skipping verification excludes runs from default verified plots.
 
 [^tvd]: *Threshold history:* The initial draft specified `0.01`; empirical BF16 TP=4 / DP=8 runs showed `0.012–0.013` max TVD from BF16 reduction-order variance with identical `S1MB (n=100)` accuracy (`99.0%`) and Brier (`0.0231` vs `0.0230`), while dynamic FP8 measured `0.028+`. Version 0.1 therefore sets the default to `0.02`.
-   - Using the exact same bundled and isolated timings at zero extra cost, DecisionX also reports **State-Forking Efficiency**: the measured end-to-end speedup of bundled execution versus independent single-question calls, compared directly against the theoretical token-work reduction. This exposes how effectively an engine exploits state sharing rather than only measuring raw chip speed.
+   - Using the bundled and isolated timings, DecisionX also reports **State-Forking Efficiency**: the measured end-to-end speedup of bundled execution versus independent single-question calls, paired with a separate timing-only APC-busted **`ColdProbe`** (mutating the fixed-width record hash in place so prefix caches cannot mask isolated prefill cost while discarding salted probabilities from Gate 1 TVD), compared directly against theoretical token-work reduction. This exposes how effectively an engine exploits state sharing rather than only measuring raw chip speed.
 4. **Companion Calibration and Trusted BF16 Reference Check:** Alongside the speed charts, every certified model and precision reports accuracy, Brier score, expected calibration error, negative log-likelihood, and confident error rate on labeled public suites. Optimized or quantized engines can additionally be gated against a pinned **trusted BF16 reference evaluation** (bounding accuracy drop and Brier score regression), ensuring that an engine cannot pass branch isolation simply by being equally wrong on both bundled and isolated calls.
 
 ### Layer 4: Focused Version 1 Model Roster
@@ -181,7 +181,7 @@ DecisionX v1 ships directly alongside this RFC as a standalone, installable open
 1. **Protocol-Neutral Closed-Loop and Open-Loop Runner:** A single asynchronous client supporting native System-One endpoints (such as Flide, `flide-torchtpu`, Kev, and vLLM `/v1/systemone` servers) and SGLang's Decisions endpoint, with disjoint warmup/sweep seeds, duration-based steady-state windows, repeated trials, open-loop Poisson arrivals, and optional raw per-request latency export.
 2. **Non-Bypassable Exactness, State-Forking, and Calibration Verifier:** Automated multi-replica verification enforcing strict probability validation, branch-isolation exactness, correlated-key stability, measured state-forking speedup, labeled S1MB calibration (binary, choice, and ordinal score), and optional BF16 reference-quality checks.
 3. **Empirical Pareto Plotter:** Automated generation of precision-separated light and dark summary and Pareto charts from canonical JSON artifacts, extracting the true non-dominated closed-loop (`c >= DP`) frontier across verified parallelism and load configurations.
-4. **Cross-Hardware Integration Tests and Reference Runs:** Reproducible end-to-end integration recipes validated against both **Cloud TPU v7x** and **NVIDIA B200** so contributors can test new engines and accelerators cleanly from day one.
+4. **Cross-Hardware Integration Tests and Reference Runs:** Reproducible end-to-end integration recipes validated across Cloud TPU v7x, Cloud TPU v6e, NVIDIA B200, NVIDIA H100, and NVIDIA RTX PRO 6000 (see [`results/v0.2-wave3-v6e/README.md`](../results/v0.2-wave3-v6e/README.md) and [`results/v0.1-reference/README.md`](../results/v0.1-reference/README.md)) so contributors can test new engines and accelerators cleanly from day one.
 
 ---
 
@@ -236,8 +236,8 @@ DecisionX is designed as an open, collaborative standard. Contributions are espe
 | :--- | :--- | :--- |
 | Reliability & Wire Validity | Zero failed, timed-out, non-finite, or unnormalized responses; exact expected option keys | Every operating point |
 | Branch Isolation (Gate 1) | `max TVD < 0.02`, `mean TVD < 0.005`, `0` confident top-1 flips, `0` stress failures (bundled vs. isolated) | Same precision, all DP replicas, before sweep |
-| State-Forking Efficiency | Measured bundled speedup vs. sum of isolated single-question calls and theoretical token reduction | Reported alongside Gate 1 |
-| Calibration & Reference Quality (Gate 2) | Accuracy, Brier score, ECE, NLL, and confident error rate at `p >= 0.9` on labeled public suites; optional delta bound vs. trusted BF16 reference | Companion table per model and precision |
+| State-Forking Efficiency | Measured bundled speedup vs. sum of isolated single-question calls, APC-busted `ColdProbe` speedup, and theoretical token reduction | Reported alongside Gate 1 |
+| Calibration & Reference Quality (Gate 2) | Accuracy, symmetric `[0, 1]` Brier score (`brier_formula="symmetric_0_1"`), ECE, NLL, and confident error rate at `p >= 0.9` on full `S1MB (n >= 100)` (required for `decisionx/v0.2` `certified`); optional delta bound vs. trusted BF16 reference | Companion table per model and precision |
 | Tokenization & Cache Hygiene | Disjoint warmup and per-point seeds; exact model tokenization required for `certified` tier | Every certified sweep |
 
 ### Canonical Result Record (One JSON File per Operating Point)

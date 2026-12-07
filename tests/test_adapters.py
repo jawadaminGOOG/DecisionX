@@ -79,24 +79,41 @@ def test_sglang_decisions_adapter_roundtrip():
     assert isinstance(adapter, SGLangDecisionsAdapter)
     assert adapter.resolve_url("http://127.0.0.1:30000") == "http://127.0.0.1:30000/v1/decisions"
 
-    bundle = generate_workload_bundles("W1", num_requests=1, seed=9)[0]
+    bundle = generate_workload_bundles("W2", num_requests=1, seed=9)[0]
     payload = adapter.build_payload("OmniJev/OneJev1.6-4B", bundle)
+    assert payload["model"] == "OmniJev/OneJev1.6-4B"
+    assert payload["input"] == bundle.context
     assert isinstance(payload["questions"], list)
-    assert len(payload["questions"]) == 5
-    assert payload["questions"][0]["type"] == "predicate"
+    assert len(payload["questions"]) == 15
 
-    wire_answers = []
+    # Verify upstream SGLang /v1/decisions wire schema: id, type (yes_no|choice|score), question, options/levels
+    q_by_id = {q["id"]: q for q in payload["questions"]}
+    assert q_by_id["noul_00"]["type"] == "yes_no"
+    assert "question" in q_by_id["noul_00"]
+    assert q_by_id["choice_00"]["type"] == "choice"
+    assert isinstance(q_by_id["choice_00"]["options"], list)
+    assert q_by_id["score_00"]["type"] == "score"
+    assert isinstance(q_by_id["score_00"]["levels"], list)
+
+    wire_answers: dict[str, dict] = {}
     for q in bundle.questions:
         if q.qtype == "noul":
-            wire_answers.append({"type": "predicate", "name": q.qid, "probability": 0.91})
-        else:
+            wire_answers[q.qid] = {"type": "yes_no", "probabilities": {"yes": 0.91, "no": 0.09}}
+        elif q.qtype == "choice":
             keys = list(q.criteria.keys())
             probs = {k: 1.0 / len(keys) for k in keys}
-            wire_answers.append({"type": "choice", "name": q.qid, "selected": keys[0], "probabilities": probs})
+            wire_answers[q.qid] = {"type": "choice", "selected": keys[0], "probabilities": probs}
+        else:
+            # Score probabilities keyed by level labels
+            levels = list(q.criteria)
+            probs = {lvl: 1.0 / len(levels) for lvl in levels}
+            wire_answers[q.qid] = {"type": "score", "probabilities": probs}
 
-    parsed = adapter.parse_response({"answers": wire_answers, "usage": {"input_tokens": 1050, "output_tokens": 0}}, bundle)
-    assert len(parsed.probabilities) == 5
+    parsed = adapter.parse_response({"answers": wire_answers, "usage": {"input_tokens": 4100, "output_tokens": 0}}, bundle)
+    assert len(parsed.probabilities) == 15
     assert parsed.probabilities["noul_00"]["true"] == pytest.approx(0.91)
+    assert parsed.probabilities["noul_00"]["false"] == pytest.approx(0.09)
+    assert set(parsed.probabilities["score_00"].keys()) == {"0", "1", "2", "3", "4"}
 
     # Reject mismatched choice option keys on /v1/decisions too
     from decisionx.adapters.base import CanonicalQuestion, DecisionBundle
@@ -107,8 +124,65 @@ def test_sglang_decisions_adapter_roundtrip():
     )
     with pytest.raises(ValueError, match="Option key mismatch"):
         adapter.parse_response(
-            {"answers": [{"type": "choice", "name": "c1", "probabilities": {"a": 0.5, "wrong": 0.5}}]},
+            {"answers": {"c1": {"type": "choice", "probabilities": {"a": 0.5, "wrong": 0.5}}}},
             cb,
+        )
+
+
+def test_sglang_decisions_list_payload_scalar_prob_and_mismatched_id_rejection():
+    from decisionx.adapters.base import CanonicalQuestion, DecisionBundle
+
+    adapter = SGLangDecisionsAdapter()
+    bundle = DecisionBundle(
+        bundle_id="sg_list",
+        context="ctx",
+        questions=[
+            CanonicalQuestion("q1", "noul", "Is urgent?"),
+            CanonicalQuestion("q2", "choice", "Pick lane", criteria={"a": "A", "b": "B"}),
+        ],
+    )
+
+    # 1. Out-of-order list payload matched by explicit id + scalar yes_no probability
+    parsed = adapter.parse_response(
+        {
+            "answers": [
+                {"id": "q2", "type": "choice", "probabilities": {"a": 0.25, "b": 0.75}},
+                {"id": "q1", "type": "yes_no", "probability": 0.8},
+            ]
+        },
+        bundle,
+    )
+    assert parsed.probabilities["q1"]["true"] == pytest.approx(0.8)
+    assert parsed.probabilities["q1"]["false"] == pytest.approx(0.2)
+    assert parsed.probabilities["q2"]["b"] == pytest.approx(0.75)
+
+    # 2. Anonymous list items (no id/name) still work via positional fallback
+    pos = adapter.parse_response(
+        {
+            "answers": [
+                {"type": "yes_no", "probability": 0.3},
+                {"type": "choice", "probabilities": {"a": 0.6, "b": 0.4}},
+            ]
+        },
+        bundle,
+    )
+    assert pos.probabilities["q1"]["true"] == pytest.approx(0.3)
+    assert pos.probabilities["q2"]["a"] == pytest.approx(0.6)
+
+    # 3. Out-of-range / non-finite scalar probability rejected
+    with pytest.raises(ValueError, match="out-of-range"):
+        adapter.parse_response({"answers": {"q1": {"type": "yes_no", "probability": 1.5}}}, bundle)
+
+    # 4. List item with explicit mismatched id/name (including {"id": None, "name": ...}) MUST NOT silently bind
+    with pytest.raises(KeyError, match="q1"):
+        adapter.parse_response(
+            {
+                "answers": [
+                    {"id": "q2", "type": "choice", "probabilities": {"a": 0.5, "b": 0.5}},
+                    {"id": None, "name": "wrong_id", "type": "yes_no", "probability": 0.9},
+                ]
+            },
+            bundle,
         )
 
 

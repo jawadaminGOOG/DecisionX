@@ -14,6 +14,7 @@ import numpy as np
 from .adapters.base import DecisionAdapter, DecisionBundle
 from .schema import (
     CalibrationResult,
+    CrossEndpointParityResult,
     DecisionXResult,
     EngineSpec,
     ExactnessGateResult,
@@ -110,7 +111,11 @@ async def _run_closed_loop_point(
     latencies_ms: list[float] = []
     failed = 0
     dispatched = 0
-    target_min_req = max(min_requests, concurrency * 4)
+    target_min_req = (
+        max(min_requests, concurrency * 2)
+        if (min_duration_sec > 0 and defn.context_tokens >= 16384)
+        else max(min_requests, concurrency * 4)
+    )
 
     # Pre-generate initial unique batch; spawn disjoint child seeds dynamically if min_duration_sec > 0
     extra_seq = np.random.SeedSequence(point_seed)
@@ -263,6 +268,7 @@ async def run_benchmark_sweep(
     exactness_gate: ExactnessGateResult | None = None,
     calibration: CalibrationResult | None = None,
     reference_quality: ReferenceQualityResult | None = None,
+    reference_parity: CrossEndpointParityResult | None = None,
     out_dir: Path | None = None,
     timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
@@ -296,17 +302,18 @@ async def run_benchmark_sweep(
                 warm_seq, run_seq = pt_seq.spawn(2)
                 warmup_seed = int(warm_seq.generate_state(1, dtype=np.uint32)[0])
                 point_seed = int(run_seq.generate_state(1, dtype=np.uint32)[0])
-                if open_loop and rate_rps is not None:
-                    pt_warm = (
-                        generate_workload_bundles(
-                            defn,
-                            num_requests=max(warmup_requests, len(endpoints)),
-                            seed=warmup_seed,
-                            corpus=provider,
-                        )
-                        if warmup_requests > 0
-                        else []
+                num_warm = max(warmup_requests, len(endpoints)) if (warmup_requests > 0 and trial_id == 1) else 0
+                pt_warm = (
+                    generate_workload_bundles(
+                        defn,
+                        num_requests=num_warm,
+                        seed=warmup_seed,
+                        corpus=provider,
                     )
+                    if num_warm > 0
+                    else []
+                )
+                if open_loop and rate_rps is not None:
                     metrics, n_dispatched = await _run_open_loop_point(
                         endpoints=endpoints,
                         adapter=adapter,
@@ -326,16 +333,6 @@ async def run_benchmark_sweep(
                     mode_name = "open_loop"
                     mode_tag = f"rps{str(rate_rps).replace('.', 'p')}"
                 else:
-                    pt_warm = (
-                        generate_workload_bundles(
-                            defn,
-                            num_requests=max(warmup_requests, len(endpoints), conc),
-                            seed=warmup_seed,
-                            corpus=provider,
-                        )
-                        if warmup_requests > 0
-                        else []
-                    )
                     metrics, n_dispatched = await _run_closed_loop_point(
                         endpoints=endpoints,
                         adapter=adapter,
@@ -361,6 +358,7 @@ async def run_benchmark_sweep(
                     exactness=exactness_gate,
                     calibration=calibration,
                     reference_quality=reference_quality,
+                    reference_parity=reference_parity,
                 )
                 tier = "certified" if (gates.is_certified and provider.exact_tokenization) else "experimental"
 
@@ -376,6 +374,7 @@ async def run_benchmark_sweep(
                         questions_per_bundle=defn.num_questions,
                         concurrency=conc,
                         corpus_source=provider.corpus_source,
+                        corpus_revision=provider.corpus_revision,
                         seed=point_seed,
                         exact_tokenization=provider.exact_tokenization,
                         mode=mode_name,

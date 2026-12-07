@@ -48,14 +48,15 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 - **Pareto Axes:** **p95 time to decision (ms, lower is better)** vs. **Decisions / sec / physical chip (higher is better)**, separated cleanly by precision (`BF16` vs. `FP8`) and engine version.
 - **Serving Modes:** Supports both **Online (open-loop Poisson arrivals, `--arrival-rates`)** and **Offline / Saturation (closed-loop `--conc-list` with `--min-duration-sec` and `--trials`)**, using strictly disjoint seeds for warmup and every measured point to eliminate unintentional prefix-cache reuse.
 - **Reliability & Wire Validity:** `0` failed, timed-out, non-finite, unnormalized, or key-mismatched responses across every operating point.
-- **Gate 1 — Non-Bypassable Branch-Isolation Exactness & State-Forking Efficiency:** Across all DP replicas, bundled multi-question probabilities must match isolated single-question evaluation at the same precision (**`max TVD < 0.02`**, **`mean TVD < 0.005`**, **`0` confident top-1 flips**, **`0` correlated-key stress errors**). Missing exactness (`--skip-verify`) keeps runs out of default verified plots. Also reports measured **State-Forking Efficiency** vs. theoretical token-work reduction.
-- **Gate 2 — Companion Calibration & Trusted BF16 Reference Check:** Publishes `Accuracy`, `Brier Score`, `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` on labeled public suites (`hotchpotch/S1MB-english-v1` binary, choice, and ordinal score), with optional `--reference-calibration` gating against a trusted BF16 baseline.
+- **Gate 1 — Non-Bypassable Branch-Isolation Exactness & State-Forking Efficiency:** Across all DP replicas, bundled multi-question probabilities must match unsalted isolated single-question evaluation at the same precision (**`max TVD < 0.02`**, **`mean TVD < 0.005`**, **`0` confident top-1 flips**, **`0` correlated-key stress errors**). Missing exactness (`--skip-verify`) keeps runs out of default verified plots. Also reports measured **State-Forking Efficiency** and a separate timing-only APC-busted **`ColdProbe`** (in-place header salt, probabilities discarded so Gate 1 TVD stays unsalted) vs. theoretical token-work reduction.
+- **Gate 2 — Companion Calibration & Trusted BF16 Reference Check:** Publishes `Accuracy`, symmetric `[0, 1]` `Brier Score` (`0.5 * sum_k (p_k - y_k)^2`, logged as `brier_formula="symmetric_0_1"`), `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` on labeled public suites (`hotchpotch/S1MB-english-v1`). In `decisionx/v0.2`, `certified` status requires exact tokenization plus full `S1MB (n>=100)` calibration; optional `--reference-calibration` and `--reference-url` flags gate against a trusted BF16 baseline.
 
 ---
 
-## Reference Results (`v0.1` — Cloud TPU v7x vs. NVIDIA B200, `Flide` vs. `vLLM`)
+## Reference Results
 
-Live multi-hardware, multi-engine `DecisionX v0.1` integration results (`228` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) and `vllm-torchtpu 0.33.0` on Cloud TPU v7x) are published in [`results/v0.1-reference/`](results/v0.1-reference/README.md):
+- **`v0.2` Multi-Hardware Showdown (Cloud TPU v6e vs. NVIDIA H100 & RTX PRO 6000, `flide 0.2.3`):** `396` 3-trial closed-loop operating points on `HuggingFaceFW/fineweb-edu:sample-10BT` with `S1MB (n=100)` symmetric `[0, 1]` Brier parity and `ColdProbe` state-forking efficiency — see [`results/v0.2-wave3-v6e/README.md`](results/v0.2-wave3-v6e/README.md).
+- **`v0.1` Reference Results (Cloud TPU v7x vs. NVIDIA B200, `Flide` vs. `vLLM`):** `228` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) and `vllm-torchtpu 0.33.0` on Cloud TPU v7x — see [`results/v0.1-reference/README.md`](results/v0.1-reference/README.md):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
@@ -120,7 +121,7 @@ DecisionX/
 │   ├── verify.py                      # Same-precision TVD gate & calibration evaluator
 │   ├── bench.py                       # Async concurrency ladder & JSON artifact writer
 │   ├── plot.py                        # Precision-separated Pareto charts & CSV/MD tables
-│   └── schema.py                      # Canonical Pydantic v2 schema (`decisionx/v0.1`)
+│   └── schema.py                      # Canonical Pydantic v2 schema (`decisionx/v0.2`, v0.1 compatible)
 ├── tests/                             # Unit & offline end-to-end tests (`pytest -v`)
 └── inferencex_pr/experimental/decisionx/  # Thin integration track for InferenceX
 ```
