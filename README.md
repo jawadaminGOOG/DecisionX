@@ -55,22 +55,24 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
 
 ## Reference Results
 
+- **`v0.3` All-Platform & Cross-Engine Summary (TPU v5e / v6e / v7x + NVIDIA L4 / A100-40GB / RTX PRO 6000 / H100 / B200):** `1,188` operating points (`20` charts) spanning all 8 accelerators across `Flide`, [`flide-torchtpu 0.3.0`](https://pypi.org/project/flide-torchtpu/0.3.0/), and `vllm-torchtpu` across all 3 TPU generations — see [`results/v0.3-all-platforms/README.md`](results/v0.3-all-platforms/README.md). *(Caveat: `vllm-torchtpu` `0.34.0-fork-stageB` results reflect an in-development, unmerged fork-prefill patch not yet upstreamed into `vllm-project/vllm-torchtpu`.)*
+- **`v0.3` Cloud TPU v5e vs. NVIDIA L4 & A100-40GB (Certified BF16, `flide 0.2.3` + `flide-torchtpu 0.3.0`):** `282` certified 3-trial closed-loop operating points with independent Gate 1 + `S1MB (n=100)` verification (`TPU v5e` #1 on `dec/$` for `OneJev1.6-4B` W2/W3 and `kev-27b` W3, beating 4× L4 by `2.07× dec/$` and `6.05×` lower W3 latency) — see [`results/v0.3-wave4-v5e/README.md`](results/v0.3-wave4-v5e/README.md).
 - **`v0.2` Multi-Hardware Showdown (Cloud TPU v6e vs. NVIDIA H100 & RTX PRO 6000, `flide 0.2.3`):** `396` 3-trial closed-loop operating points on `HuggingFaceFW/fineweb-edu:sample-10BT` with `S1MB (n=100)` symmetric `[0, 1]` Brier parity and `ColdProbe` state-forking efficiency — see [`results/v0.2-wave3-v6e/README.md`](results/v0.2-wave3-v6e/README.md).
-- **`v0.1` Reference Results (Cloud TPU v7x vs. NVIDIA B200, `Flide` vs. `vLLM`):** `228` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) and `vllm-torchtpu 0.33.0` on Cloud TPU v7x — see [`results/v0.1-reference/README.md`](results/v0.1-reference/README.md):
+- **`v0.1` Reference Results (Cloud TPU v7x vs. NVIDIA B200, `Flide` vs. `vLLM`):** `228` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) and `vllm-torchtpu 0.33.0` on Cloud TPU v7x — see [`results/v0.1-reference/README.md`](results/v0.1-reference/README.md).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
-  <img alt="DecisionX Pareto Frontier — jaredpalmer/kev-27b (BF16)" src="./results/v0.1-reference/charts/decisionx_jaredpalmer_kev-27b_bf16_light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.3-all-platforms/charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
+  <img alt="DecisionX All-Platform — jaredpalmer/kev-27b (BF16)" src="./results/v0.3-all-platforms/charts/decisionx_jaredpalmer_kev-27b_bf16_light.png" width="100%">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_OmniJev_OneJev1_6-4B_bf16_dark.png">
-  <img alt="DecisionX Pareto Frontier — OmniJev/OneJev1.6-4B (BF16)" src="./results/v0.1-reference/charts/decisionx_OmniJev_OneJev1_6-4B_bf16_light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.3-all-platforms/charts/decisionx_OmniJev_OneJev1_6-4B_bf16_dark.png">
+  <img alt="DecisionX All-Platform — OmniJev/OneJev1.6-4B (BF16)" src="./results/v0.3-all-platforms/charts/decisionx_OmniJev_OneJev1_6-4B_bf16_light.png" width="100%">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.1-reference/charts/decisionx_Qwen_Qwen3_5-27B_bf16_dark.png">
-  <img alt="DecisionX Engine Comparison — Qwen/Qwen3.5-27B (BF16): Flide vs. vLLM 0.34.0" src="./results/v0.1-reference/charts/decisionx_Qwen_Qwen3_5-27B_bf16_light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="./results/v0.3-all-platforms/charts/decisionx_Qwen_Qwen3_5-27B_bf16_dark.png">
+  <img alt="DecisionX Cross-Engine — Qwen/Qwen3.5-27B (BF16): Flide vs. vLLM & vllm-torchtpu (unmerged fork-prefill patch)" src="./results/v0.3-all-platforms/charts/decisionx_Qwen_Qwen3_5-27B_bf16_light.png" width="100%">
 </picture>
 
 - **Cross-silicon `S1MB` (`n=100`) calibration parity:** `jaredpalmer/kev-27b` (BF16) scores **`99.0%` accuracy / `0.0231` Brier** on Cloud TPU v7x (`flide-torchtpu`) vs. **`99.0%` accuracy / `0.0230` Brier** on NVIDIA B200 (`flide 0.1.22`); `OmniJev/OneJev1.6-4B` (BF16) scores **`91.0%` / `0.1172` Brier** on TPU v7x vs. **`91.0%` / `0.1179` Brier** on B200 — all within Gate 1 (`max TVD = 0.0063–0.0128`) on both accelerators.[^1]
