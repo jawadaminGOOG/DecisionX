@@ -1,64 +1,90 @@
 # DecisionX
 
-> **Disclaimer:** DecisionX is an independent, vendor-neutral open-source benchmark proposal and toolset, and is not affiliated with any formal vendor benchmark program.
+> **Disclaimer:** DecisionX is an independent, vendor-neutral open-source benchmark standard and toolset, and is not affiliated with any formal vendor benchmark program.
 
-**DecisionX** is an open, hardware- and engine-neutral systems and Pareto benchmark standard for native **System-One decision models**—built to compare accelerators (NVIDIA GPUs, AMD GPUs, Google Cloud TPUs) and serving engines (`Flide`, `SGLang`, `vLLM`, `TorchTPU`) apples to apples across latency and throughput regimes.
+**DecisionX** is an open, hardware- and engine-neutral systems benchmark for native **System-One decision models**. It gives infrastructure and serving-engine engineers an apples-to-apples way to compare accelerators (NVIDIA GPUs, AMD GPUs, and Google Cloud TPUs) and serving engines (Flide, SGLang, vLLM, and TorchTPU) across latency, throughput, and probability integrity.
 
-Read the complete design specification in [**docs/RFC-001-decisionx.md**](docs/RFC-001-decisionx.md).
-
----
-
-## Why DecisionX Exists
-
-### System-One Decision Models
-Alongside generative language models that write text token by token, many production software workflows—guardrails, ticket and alert routing, multi-rule policy auditing, and agent control loops—rely on **System-One decision models** (such as `jaredpalmer/kev-27b` and `OmniJev/OneJev1.6-4B`). Given a **shared context** and a **bundle of typed questions** (binary checks, multiple-choice routing, ordinal scores), these models execute a single prefill forward pass with **zero autoregressive decode steps** and return calibrated probabilities for every question.
-
-Modern serving engines accelerate these calls with **exact state forking**: encoding the shared context once into attention KV cache (and, for hybrid architectures, recurrent linear-attention state), then branching every question in parallel with isolated masks so no question can leak attention into another.
-
-### The Gap Between Existing Benchmarks
-- **Generative serving suites (e.g., InferenceX):** Measure output throughput against decode interactivity (`tok/s/user`). Because decision models emit zero generated tokens, the decode-speed axis is undefined, single-config concurrency sweeps flatten into a vertical wall once saturated, and single-prompt traffic misses multi-question state forking.
-- **Decision capability leaderboards (e.g., S1MB, JevBench, SO-Arena):** Measure task accuracy and calibration, not accelerator throughput per physical chip under steady-state load.
-
-### What an Infrastructure Engineer Gets Out of DecisionX
-1. **Fair cross-hardware selection:** Sweeping each accelerator's valid parallelism layouts (`TP`, `DP`) and load levels (`c` or Poisson arrival rate `λ`) and plotting the **empirical non-dominated Pareto envelope** reveals which chip and serving engine actually wins at any target latency—capturing both static replicas and continuous-batching engines fairly.
-2. **Actionable deployment recipe & fleet sizing:** Every point on the frontier corresponds to a concrete, verified `(TP, DP, Precision, Load)` configuration, giving teams both the exact serving flags and the per-chip capacity needed to size production clusters.
-3. **Engine & compiler scoreboard:** Tracks whether new kernels, linear-attention solvers, continuous batchers, or quantization paths genuinely expand a chip's frontier—and quantifies **State-Forking Efficiency** (measured speedup vs. theoretical token-work reduction)—without degrading calibrated probabilities.
+For the complete design specification, read [**docs/RFC-001-decisionx.md**](docs/RFC-001-decisionx.md).
 
 ---
 
-## Version 1 Standard (At a Glance)
+## What an Infrastructure Engineer Gets Out of DecisionX
 
-### Model Roster (Native System-One Only)
-- **Large Frontier Tier (27B Hybrid GDN + Attention):** `jaredpalmer/kev-27b`
-- **Compact Low-Latency Tier (4B):** `OmniJev/OneJev1.6-4B`
+Evaluating hardware and serving software for decision models usually requires piecing together mismatched scripts and unverified throughput claims. DecisionX answers three concrete engineering questions in a single view:
 
-### Canonical Stateless Workloads (`0%` Cross-Request Reuse)
-Like InferenceX, DecisionX reports factual latency and throughput curves without prescribing arbitrary SLAs:
-
-| ID | Archetype | Shared Context | Questions / Bundle | Question Mix |
-| :--- | :--- | :---: | :---: | :--- |
-| **`W1`** | **Inline Triage** | `1,024` tokens | `5` | 3 binary (`noul`), 2 four-way `choice` |
-| **`W2`** | **Multi-Rule Policy Audit** | `4,096` tokens | `15` | 8 binary, 5 `choice`, 2 ordinal `score` |
-| **`W3`** | **Long-Document Evaluation** | `16,384` tokens | `20` | 10 binary, 6 `choice`, 4 ordinal `score` |
-
-- **Performance payloads:** Deterministically sliced to exact token lengths with zero cross-request prefix reuse; supports Hugging Face corpora (`fineweb` / `wikipedia`) as well as `builtin-public-prose` (12 synthetic prose paragraphs used in the v0.1 reference runs).
-- **Accuracy & calibration validation:** Never evaluated on performance prompts—validated on public labeled suites (`hotchpotch/S1MB-english-v1`, Kev's public evaluation suite) plus a built-in 10-case triage smoke check.
-
-### Primary Axes & Mandatory Certification Gates
-- **Pareto Axes:** **p95 time to decision (ms, lower is better)** vs. **Decisions / sec / physical chip (higher is better)**, separated cleanly by precision (`BF16` vs. `FP8`) and engine version.
-- **Serving Modes:** Supports both **Online (open-loop Poisson arrivals, `--arrival-rates`)** and **Offline / Saturation (closed-loop `--conc-list` with `--min-duration-sec` and `--trials`)**, using strictly disjoint seeds for warmup and every measured point to eliminate unintentional prefix-cache reuse.
-- **Reliability & Wire Validity:** `0` failed, timed-out, non-finite, unnormalized, or key-mismatched responses across every operating point.
-- **Gate 1 — Non-Bypassable Branch-Isolation Exactness & State-Forking Efficiency:** Across all DP replicas, bundled multi-question probabilities must match unsalted isolated single-question evaluation at the same precision (**`max TVD < 0.02`**, **`mean TVD < 0.005`**, **`0` confident top-1 flips**, **`0` correlated-key stress errors**). Missing exactness (`--skip-verify`) keeps runs out of default verified plots. Also reports measured **State-Forking Efficiency** and a separate timing-only APC-busted **`ColdProbe`** (in-place header salt, probabilities discarded so Gate 1 TVD stays unsalted) vs. theoretical token-work reduction.
-- **Gate 2 — Companion Calibration & Trusted BF16 Reference Check:** Publishes `Accuracy`, symmetric `[0, 1]` `Brier Score` (`0.5 * sum_k (p_k - y_k)^2`, logged as `brier_formula="symmetric_0_1"`), `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9` on labeled public suites (`hotchpotch/S1MB-english-v1`). In `decisionx/v0.2`, `certified` status requires exact tokenization plus full `S1MB (n>=100)` calibration; optional `--reference-calibration` and `--reference-url` flags gate against a trusted BF16 baseline.
+1. **Which accelerator and serving engine wins at my latency budget?** By sweeping valid parallelism layouts and plotting each stack's empirical non-dominated Pareto envelope—**decisions per second per physical chip** against **p95 time to decision**—teams can compare GPUs, TPUs, and engines fairly at any latency regime.
+2. **Which exact deployment recipe and chip count should I provision?** Every point on the frontier maps to a verified parallelism, precision, and load configuration, translating directly into cluster sizing and serving flags without guessing where queueing begins.
+3. **Do serving optimizations preserve calibrated probabilities?** Every benchmark run is gated by zero-failure reliability, same-precision branch-isolation exactness, measured state-forking efficiency, and a companion public calibration table.
 
 ---
 
-## Reference Results
+## 1. Primer: How System-One Decision Models Work
 
-- **`v0.3` All-Platform & Cross-Engine Summary (TPU v5e / v6e / v7x + NVIDIA L4 / A100-40GB / RTX PRO 6000 / H100 / B200):** `1,188` operating points (`20` charts) spanning all 8 accelerators across `Flide`, [`flide-torchtpu 0.3.0`](https://pypi.org/project/flide-torchtpu/0.3.0/), and `vllm-torchtpu` across all 3 TPU generations — see [`results/v0.3-all-platforms/README.md`](results/v0.3-all-platforms/README.md). *(Caveat: `vllm-torchtpu` `0.34.0-fork-stageB` results reflect an in-development, unmerged fork-prefill patch not yet upstreamed into `vllm-project/vllm-torchtpu`.)*
-- **`v0.3` Cloud TPU v5e vs. NVIDIA L4 & A100-40GB (Certified BF16, `flide 0.2.3` + `flide-torchtpu 0.3.0`):** `282` certified 3-trial closed-loop operating points with independent Gate 1 + `S1MB (n=100)` verification (`TPU v5e` #1 on `dec/$` for `OneJev1.6-4B` W2/W3 and `kev-27b` W3, beating 4× L4 by `2.07× dec/$` and `6.05×` lower W3 latency) — see [`results/v0.3-wave4-v5e/README.md`](results/v0.3-wave4-v5e/README.md).
-- **`v0.2` Multi-Hardware Showdown (Cloud TPU v6e vs. NVIDIA H100 & RTX PRO 6000, `flide 0.2.3`):** `396` 3-trial closed-loop operating points on `HuggingFaceFW/fineweb-edu:sample-10BT` with `S1MB (n=100)` symmetric `[0, 1]` Brier parity and `ColdProbe` state-forking efficiency — see [`results/v0.2-wave3-v6e/README.md`](results/v0.2-wave3-v6e/README.md).
-- **`v0.1` Reference Results (Cloud TPU v7x vs. NVIDIA B200, `Flide` vs. `vLLM`):** `228` harvested operating points across `OmniJev/Flide 0.1.22` and `vLLM 0.34.0` on NVIDIA B200, and [`flide-torchtpu 0.1.0`](https://github.com/jawadaminGOOG/flide-torchtpu) and `vllm-torchtpu 0.33.0` on Cloud TPU v7x — see [`results/v0.1-reference/README.md`](results/v0.1-reference/README.md).
+Modern AI systems combine two complementary patterns: open-ended text generation (writing code, summarizing documents, and multi-step reasoning) and rapid structured judgment (guardrails, routing, multi-rule policy auditing, and agent control loops).
+
+**System-One decision models**—including open-weight families such as Kev and OneJev—are built specifically for structured judgment. Each call provides two inputs: a **shared context** (such as a document, trace, or conversation) and a **bundle of typed questions** (binary checks, multiple-choice selections, and ordinal scores). In a single prefill forward pass with **zero autoregressive decode steps**, the model scores every question and outputs calibrated probabilities.
+
+Modern decision-serving engines accelerate these calls with **exact state forking**:
+1. **Shared context pass:** The engine encodes the shared context once into full-attention key-value representations and, for hybrid models, recurrent linear-attention states.
+2. **Isolated branch pass:** Every question in the bundle branches from that shared state in parallel under an attention mask that lets each question read the shared context and its own tokens—**never** any sibling question in the bundle.
+
+When implemented cleanly, exact state forking returns the exact same probabilities as evaluating each question completely alone while amortizing the shared context across the entire bundle.
+
+---
+
+## 2. Motivation: Why Existing Benchmarks Leave a Gap
+
+Existing open-source benchmarks serve essential roles, but neither was designed to measure decision-model serving systems under steady-state load:
+
+- **Generative serving benchmarks (such as InferenceX):** Purpose-built for autoregressive text generation, plotting aggregate throughput against per-user decode speed. Because decision models emit zero generated tokens, decode interactivity is undefined, concurrency sweeps on static layouts behave differently from continuous decode batching, and independent-prompt workloads do not exercise intra-request state forking.
+- **Capability leaderboards (such as S1MB, JevBench, and SO-Arena):** Establish model intelligence and probability calibration across tasks, but do not normalize throughput to physical chips, sweep parallelism topologies, or test branch isolation under live serving load.
+
+| Dimension | Generative Suites (e.g., InferenceX) | Capability Leaderboards (e.g., S1MB, JevBench) | **DecisionX** |
+| :--- | :--- | :--- | :--- |
+| **Core Question** | How efficiently does hardware generate text? | How accurate and calibrated is the model? | **How many verified decisions per chip can hardware and engines serve across latency regimes?** |
+| **Workload Geometry** | Independent prompts with autoregressive decode | Isolated evaluation examples | **Shared context branching into bundled questions, prefill only** |
+| **Primary Trade-Off** | Concurrency vs. per-user decode speed | Accuracy vs. model size | **Parallelism & precision vs. p95 time to decision** |
+| **Integrity Check** | Standard generative accuracy evaluations | Task accuracy and calibration | **Same-precision branch-isolation gate + companion calibration table** |
+
+---
+
+## 3. Approach and Design: How DecisionX Works Layer by Layer
+
+```mermaid
+flowchart LR
+    L1["Layer 1: Factual Workloads<br/>1k/5Q · 4k/15Q · 16k/20Q<br/>Public corpus · 0% cross-req reuse"] --> G1["Layer 3: Gate 1 & Gate 2<br/>Zero failures · Same-precision TVD < 0.02<br/>Cold state-forking · Public S1MB calibration"]
+    G1 --> L2["Layer 2: Parallelism & Load Sweep<br/>Sweep TP/DP and concurrency or Poisson rate<br/>Record saturated operating points"]
+    L2 --> OUT["Precision-Separated Pareto Envelope<br/>p95 Time to Decision vs. Decisions/sec/Chip"]
+```
+
+### Layer 1: Factual Stateless Workloads and Public Data Sources
+
+Like InferenceX, DecisionX reports factual performance curves without prescribing arbitrary latency SLAs. Three stateless text archetypes span short, medium, and long contexts with zero cross-request prefix reuse:
+- **Inline Triage:** Short contexts paired with five questions for low-latency guardrails and routing.
+- **Multi-Rule Policy Audit:** Medium contexts paired with fifteen questions for compliance, security, and rubric checks.
+- **Long-Document Evaluation:** Long contexts paired with twenty questions for deep auditing over contracts, logs, or diffs.
+
+Performance payloads are sliced deterministically from pinned public text corpora using each model's native tokenizer, while accuracy and calibration are always evaluated separately on labeled public suites rather than synthetic performance prompts.
+
+### Layer 2: Parallelism Sweeps and the Hardware Pareto Frontier
+
+Comparing two accelerators at one arbitrary tensor-parallelism setting penalizes whichever chip prefers a different sharding strategy. DecisionX sweeps each platform's valid tensor- and data-parallel layouts across closed-loop saturation or open-loop Poisson arrivals, then plots the outer non-dominated envelope: **p95 time to decision** horizontally (lower is better) against **decisions per second per physical chip** vertically (higher is better). Wider tensor parallelism shifts operating points leftward for lower tail latency; wider data parallelism shifts them upward for maximum per-chip efficiency.
+
+### Layer 3: Precision Separation and the Two-Gate Integrity Contract
+
+To ensure serving optimizations never trade silent probability corruption for speed, DecisionX enforces two mandatory gates and separates BF16 and FP8 results into distinct chart views:
+1. **Gate 1 — Non-Bypassable Branch-Isolation Exactness and State-Forking Efficiency:** Before throughput sweeps are certified, every replica evaluates deterministic multi-question bundles both bundled and completely isolated at the same precision (plus correlated-key stress inputs), requiring tight agreement with zero confident top-1 flips. A separate timing-only cold probe measures true state-forking speedup against theoretical token-work reduction without contaminating prefix caches.
+2. **Gate 2 — Companion Public Calibration:** Every certified submission publishes ground-truth accuracy, symmetric Brier score, expected calibration error, negative log-likelihood, and high-confidence error rate on labeled public suites alongside optional comparison against a trusted BF16 reference.
+
+---
+
+## 4. Published Cross-Platform Results
+
+Explore the complete reproducible result directories, CSV tables, and calibration reports:
+- [**`v0.3` All-Platform & Cross-Engine Summary (8 Accelerators, 1,188 Points, 20 Charts)**](results/v0.3-all-platforms/README.md): Cloud TPU v5e, v6e, and v7x alongside NVIDIA L4, A100-40GB, RTX PRO 6000, H100, and B200 across Flide, [flide-torchtpu 0.3.0](https://pypi.org/project/flide-torchtpu/0.3.0/), and `vllm-torchtpu`. *(Caveat: `vllm-torchtpu` `0.34.0-fork-stageB` rows reflect an in-development, unmerged fork-prefill patch not yet upstreamed into `vllm-project/vllm-torchtpu`.)*
+- [**`v0.3` Cloud TPU v5e vs. NVIDIA L4 & A100-40GB (282 Certified Points)**](results/v0.3-wave4-v5e/README.md): 3-trial closed-loop BF16 comparison (`flide 0.2.3` + `flide-torchtpu 0.3.0`), where Cloud TPU v5e leads on decisions per dollar for `OneJev1.6-4B` W2/W3 and `kev-27b` W3 (`2.07x` higher decisions per dollar and `6.05x` lower W3 latency than 4x L4).
+- [**`v0.2` Cloud TPU v6e vs. NVIDIA H100 & RTX PRO 6000 (396 Points)**](results/v0.2-wave3-v6e/README.md): 3-trial closed-loop BF16 runs on `HuggingFaceFW/fineweb-edu:sample-10BT` with `S1MB (n=100)` symmetric Brier parity and cold state-forking efficiency.
+- [**`v0.1` Cloud TPU v7x vs. NVIDIA B200 Reference (228 Points)**](results/v0.1-reference/README.md): Cross-accelerator and 2x2 Flide vs. vLLM reference baselines.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./results/v0.3-all-platforms/charts/decisionx_jaredpalmer_kev-27b_bf16_dark.png">
@@ -75,20 +101,34 @@ Like InferenceX, DecisionX reports factual latency and throughput curves without
   <img alt="DecisionX Cross-Engine — Qwen/Qwen3.5-27B (BF16): Flide vs. vLLM & vllm-torchtpu (unmerged fork-prefill patch)" src="./results/v0.3-all-platforms/charts/decisionx_Qwen_Qwen3_5-27B_bf16_light.png" width="100%">
 </picture>
 
-- **Cross-silicon `S1MB` (`n=100`) calibration parity:** `jaredpalmer/kev-27b` (BF16) scores **`99.0%` accuracy / `0.0231` Brier** on Cloud TPU v7x (`flide-torchtpu`) vs. **`99.0%` accuracy / `0.0230` Brier** on NVIDIA B200 (`flide 0.1.22`); `OmniJev/OneJev1.6-4B` (BF16) scores **`91.0%` / `0.1172` Brier** on TPU v7x vs. **`91.0%` / `0.1179` Brier** on B200 — all within Gate 1 (`max TVD = 0.0063–0.0128`) on both accelerators.[^1]
-- **Long-context W3 (16k/20Q) parity & state-forking speedup:** Cloud TPU v7x (`flide-torchtpu`) reaches **`84–87%` of NVIDIA B200 per-chip throughput on W3** (`20.4` vs `24.2` dec/s/chip on `kev-27b`; `89.6` vs `103.2` on `OneJev1.6-4B`), achieving **`16.3x–18.1x`** measured state-forking speedup over isolated `Q=1` evaluation.
-- **2×2 `Flide` vs. `vLLM` cross-engine comparison (`Qwen/Qwen3.5-27B`, `/v1/systemone`, APC ON):**[^2] On NVIDIA B200, `Flide 0.1.22` runs at **`1.67x`** (W1), **`3.11x`** (W2), and **`1.56x`** (W3) over `vLLM 0.34.0`. On Cloud TPU v7x, `flide-torchtpu 0.1.0` runs at **`2.15x`** (W1: `42.4` vs `19.7` d/s/c), **`4.28x`** (W2: `38.7` vs `9.05` d/s/c), and **`5.60x`** (W3: `20.3` vs `3.62` d/s/c) over `vllm-torchtpu 0.33.0` (`TP=2 DP=4`, with [vllm-torchtpu#3922](https://github.com/vllm-project/vllm-torchtpu/pull/3922)) — and **`1.86x`** (W2) / **`1.37x`** (W3) over B200 `vLLM 0.34.0` per chip.
-- **Gate 1 catches live FP8 drift identically across accelerators:** Dynamic per-token FP8 (`--quantize fp8`) exceeded the `0.02` Gate 1 threshold on both TPU v7x (`max TVD = 0.0277`) and B200 (`max TVD = 0.0321–0.0401`) and stays excluded from verified BF16 frontiers.
+### Key Observed Findings
+- **Cross-silicon calibration parity:** On `S1MB (n=100)`, `jaredpalmer/kev-27b` (BF16) scores `99.0%` accuracy (`0.0231` Brier) on Cloud TPU v7x vs. `99.0%` (`0.0230` Brier) on NVIDIA B200; `OmniJev/OneJev1.6-4B` (BF16) scores `91.0%` (`0.1172` Brier) on TPU v7x vs. `91.0%` (`0.1179` Brier) on B200—all passing Gate 1 (`max TVD = 0.0063–0.0128`).[^1]
+- **Long-context efficiency and state forking:** Cloud TPU v7x (`flide-torchtpu`) reaches `84–87%` of NVIDIA B200 per-chip throughput on 16k-context W3 (`20.4` vs. `24.2` d/s/c on `kev-27b`; `89.6` vs. `103.2` on `OneJev1.6-4B`) with `16.3x–18.1x` measured state-forking speedup over isolated single-question calls.
+- **Cross-engine serving impact:** On `Qwen/Qwen3.5-27B` (`/v1/systemone`, APC ON),[^2] `Flide 0.1.22` outperforms `vLLM 0.34.0` on B200 by `1.56x–3.11x`, and `flide-torchtpu 0.1.0` outperforms baseline `vllm-torchtpu 0.33.0` (`TP=2 DP=4`, [vllm-torchtpu#3922](https://github.com/vllm-project/vllm-torchtpu/pull/3922)) on TPU v7x by `2.15x–5.60x`.
+- **Integrity gate catches live FP8 drift identically across accelerators:** Dynamic per-token FP8 (`--quantize fp8`) exceeded the `0.02` Gate 1 TVD limit on both TPU v7x (`0.0277`) and B200 (`0.0321–0.0401`) and stays cleanly excluded from verified BF16 frontiers.
 
-[^1]: Reference points used `trials=1`, `32–128` requests/point, and `builtin-public-prose` (12 synthetic paragraphs, exact model tokenization); TPU runs used `flide-tpu serve-dist`. See [results/v0.1-reference/README.md](results/v0.1-reference/README.md) for details.
+[^1]: v0.1 reference points used `trials=1`, `32–128` requests/point, and `builtin-public-prose` (12 synthetic paragraphs, exact model tokenization); TPU runs used `flide-tpu serve-dist`. See [results/v0.1-reference/README.md](results/v0.1-reference/README.md) for details.
 [^2]: Experimental cross-engine track: all four `Qwen/Qwen3.5-27B` `/v1/systemone` stacks measured bundled-vs-isolated `max TVD` in `0.023–0.061` (above the `0.02` Gate 1 threshold) with `100%` `builtin-triage-10` smoke accuracy; layout/concurrency sweeps differed (`vllm-torchtpu` `TP=2 DP=4` vs. `flide-torchtpu` `TP=1 DP=8`; B200 `vLLM` swept to `c=16` vs. `c=32` on Flide).
 
-## Quick Start
+---
+
+## 5. Planned for Version 2 & Community Contributions
+
+- **Multi-turn incremental agent sessions** with standardized concurrent session counts and cache-eviction rules.
+- **Multimodal UI and screenshot triage** workloads for vision-capable System-One models.
+- **Optional cost and power overlays** (`$/1M decisions` and `decisions/sec/kW`) using transparent public pricing.
+- **Expanded architectures and wire adapters** (MoE decision models, vLLM scoring endpoints, and additional hardware baselines).
+
+---
+
+## 6. Getting Started & Technical Reference
+
+### Quick Start
 
 ```bash
 pip install -e ".[dev]"
 
-# 1. Verify branch-isolation exactness (TVD < 0.02) and calibration
+# 1. Verify branch-isolation exactness (max TVD < 0.02) and calibration
 decisionx verify \
   --base-url http://127.0.0.1:8000 \
   --adapter systemone \
@@ -112,7 +152,18 @@ decisionx bench \
 decisionx plot --input-dir ./results --out-dir ./report
 ```
 
-## Repository Layout
+### Canonical Workload & Gate Specifications
+
+| ID | Archetype | Shared Context | Questions / Bundle | Question Mix |
+| :--- | :--- | :---: | :---: | :--- |
+| **`W1`** | **Inline Triage** | `1,024` tokens | `5` | 3 binary (`noul`), 2 four-way `choice` |
+| **`W2`** | **Multi-Rule Policy Audit** | `4,096` tokens | `15` | 8 binary, 5 `choice`, 2 ordinal `score` |
+| **`W3`** | **Long-Document Evaluation** | `16,384` tokens | `20` | 10 binary, 6 `choice`, 4 ordinal `score` |
+
+- **Version 1 Model Roster:** `jaredpalmer/kev-27b` (27B hybrid GDN + full attention) and `OmniJev/OneJev1.6-4B` (4B compact tier).
+- **Certification Criteria (`decisionx/v0.2`):** `0` failed/malformed responses; Gate 1 `max TVD < 0.02`, `mean TVD < 0.005`, `0` confident top-1 flips, `0` correlated-key stress errors; Gate 2 exact tokenization + `hotchpotch/S1MB-english-v1` (`n>=100`) reporting `Accuracy`, `symmetric_0_1` Brier (`0.5 * sum_k (p_k - y_k)^2`), `ECE`, `NLL`, and `Confident Error Rate @ p >= 0.9`.
+
+### Repository Layout
 
 ```text
 DecisionX/
@@ -127,12 +178,6 @@ DecisionX/
 ├── tests/                             # Unit & offline end-to-end tests (`pytest -v`)
 └── inferencex_pr/experimental/decisionx/  # Thin integration track for InferenceX
 ```
-
-## Planned for Version 2
-- **Multi-turn incremental agent sessions** with standardized concurrent session counts and cache-memory rules.
-- **Multimodal UI / screenshot triage** workloads for vision-capable System-One models.
-- **Optional economic & power overlays** (`$/1M decisions` and `decisions/sec/kW`).
-- **Expanded architectures & adapters** (MoE decision models, vLLM scoring endpoints).
 
 ## License
 
