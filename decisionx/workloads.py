@@ -543,31 +543,74 @@ def _apply_mid_doc_edit(
     edit_offset: int,
     edit_tag: str,
     provider: PublicCorpusProvider,
-) -> tuple[str, int]:
-    """Splice a deterministic edit at non-64-aligned `edit_offset`, preserving the exact byte prefix."""
+) -> tuple[str, int, int]:
+    """Splice a deterministic edit at non-64-aligned `edit_offset`, preserving the exact byte prefix.
+
+    Returns `(edited_text, edit_char_offset, actual_token_offset)` with both char/byte offset
+    and token offset guaranteed not divisible by 64.
+    """
     if provider._encode is not None and provider._decode is not None:
         ids = provider._encode(text)
         tok_off = _non_aligned_offset(edit_offset, len(ids))
         prefix_text = provider._decode(ids[:tok_off])
+        if len(prefix_text) % 64 == 0 or len(prefix_text.encode("utf-8")) % 64 == 0:
+            for delta in range(1, min(len(ids), 64)):
+                found = False
+                for cand in (tok_off + delta, tok_off - delta):
+                    if 1 <= cand < len(ids) and cand % 64 != 0:
+                        cand_prefix = provider._decode(ids[:cand])
+                        if len(cand_prefix) % 64 != 0 and len(cand_prefix.encode("utf-8")) % 64 != 0:
+                            tok_off = cand
+                            prefix_text = cand_prefix
+                            found = True
+                            break
+                if found:
+                    break
         edit_str = f" [{edit_tag} amended_policy_state] "
         edit_ids = provider._encode(edit_str)
         suffix_start = min(len(ids), tok_off + max(1, len(edit_ids)))
         suffix_text = provider._decode(ids[suffix_start:])
-        return f"{prefix_text}{edit_str}{suffix_text}", len(prefix_text)
+        return f"{prefix_text}{edit_str}{suffix_text}", len(prefix_text), tok_off
 
     spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
     if len(spans) < 16:
         c_pos = max(1, len(text) // 2)
-        return f"{text[:c_pos]} [{edit_tag} amended_policy_state] {text[c_pos:]}", c_pos
+        if c_pos % 64 == 0 or len(text[:c_pos].encode("utf-8")) % 64 == 0:
+            c_pos = c_pos + 1 if (c_pos + 1) < len(text) else max(1, c_pos - 1)
+        actual_tok_off = max(1, int(round(c_pos / 4.0)))
+        if actual_tok_off % 64 == 0:
+            actual_tok_off += 1
+        return f"{text[:c_pos]} [{edit_tag} amended_policy_state] {text[c_pos:]}", c_pos, actual_tok_off
 
     approx_word_off = int(round(edit_offset / _TOKENS_PER_WORD_ESTIMATE))
     word_off = max(9, min(approx_word_off, len(spans) - 8))
-    if word_off % 64 == 0:
-        word_off = word_off + 1 if (word_off + 1) < len(spans) - 4 else word_off - 1
+
+    def _is_64_aligned(w: int) -> bool:
+        c = spans[w][0]
+        est_tok = int(round(w * _TOKENS_PER_WORD_ESTIMATE))
+        return (
+            (w % 64 == 0)
+            or (c % 64 == 0)
+            or (len(text[:c].encode("utf-8")) % 64 == 0)
+            or (est_tok % 64 == 0)
+        )
+
+    if _is_64_aligned(word_off):
+        for delta in range(1, max(len(spans), 64)):
+            found = False
+            for cand in (word_off + delta, word_off - delta):
+                if 1 <= cand < len(spans) - 4 and not _is_64_aligned(cand):
+                    word_off = cand
+                    found = True
+                    break
+            if found:
+                break
+
     c_start = spans[word_off][0]
     c_end = spans[min(len(spans) - 1, word_off + 2)][1]
+    actual_tok_off = int(round(word_off * _TOKENS_PER_WORD_ESTIMATE))
     edited = f"{text[:c_start]}[{edit_tag} amended_policy_state]{text[c_end:]}"
-    return edited, c_start
+    return edited, c_start, actual_tok_off
 
 
 def generate_agent_loop_bundles(
@@ -632,7 +675,7 @@ def generate_agent_loop_bundles(
             if step_idx == edit_after_a:
                 if include_edits:
                     off_a = _non_aligned_offset(531 + traj_idx * 128, cur_tokens)
-                    edited_ctx, c_start = _apply_mid_doc_edit(
+                    edited_ctx, c_start, actual_off_a = _apply_mid_doc_edit(
                         acc_ctx, off_a, f"EDIT_{traj_id}_A_{off_a}", provider
                     )
                     bundles.append(
@@ -645,7 +688,7 @@ def generate_agent_loop_bundles(
                                 "trajectory_id": traj_id,
                                 "turn_idx": turn_idx,
                                 "turn_kind": "mid_doc_edit",
-                                "edit_offset": off_a,
+                                "edit_offset": actual_off_a,
                                 "edit_char_offset": c_start,
                                 "base_turn_idx": grow_turn_idx,
                                 "context_tokens": cur_tokens,
@@ -683,7 +726,7 @@ def generate_agent_loop_bundles(
             # Deterministic non-64-aligned mid-document edit #2 deeper in the trajectory
             if include_edits and edit_after_b is not None and step_idx == edit_after_b:
                 off_b = _non_aligned_offset(2077 + traj_idx * 128, cur_tokens)
-                edited_ctx_b, c_start_b = _apply_mid_doc_edit(
+                edited_ctx_b, c_start_b, actual_off_b = _apply_mid_doc_edit(
                     acc_ctx, off_b, f"EDIT_{traj_id}_B_{off_b}", provider
                 )
                 bundles.append(
@@ -696,7 +739,7 @@ def generate_agent_loop_bundles(
                             "trajectory_id": traj_id,
                             "turn_idx": turn_idx,
                             "turn_kind": "mid_doc_edit",
-                            "edit_offset": off_b,
+                            "edit_offset": actual_off_b,
                             "edit_char_offset": c_start_b,
                             "base_turn_idx": grow_turn_idx,
                             "context_tokens": cur_tokens,
@@ -707,7 +750,7 @@ def generate_agent_loop_bundles(
 
         # Final sibling follow-up probe extending final growing step (+512 -> 8192 for default 8 steps)
         if include_sibling_probes:
-            final_parent_idx = turn_idx - 1
+            final_parent_idx = grow_turn_idx
             probe_chunk_b = provider.build_context(
                 step_tokens,
                 seed=traj_seed + 70_001,
@@ -760,7 +803,7 @@ def _render_deterministic_png_b64(seed_val: int, width: int = 64, height: int = 
 
 
 def _png_media_item(b64_data: str) -> dict[str, Any]:
-    return {"type": "image", "mime_type": "image/png", "data": b64_data}
+    return {"type": "image", "data": f"data:image/png;base64,{b64_data}"}
 
 
 def generate_multimodal_gui_bundles(

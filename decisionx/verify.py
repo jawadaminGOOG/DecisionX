@@ -417,6 +417,7 @@ async def run_paired_ab_verify(
     headers: dict[str, str] | None = None,
     candidate_headers: dict[str, str] | None = None,
     candidate_model: str | None = None,
+    warmup_per_workload: int = 1,
 ) -> PairedABVerifyResult:
     """Compare a baseline endpoint (flag OFF) against a candidate endpoint across W1-W6.
 
@@ -425,6 +426,9 @@ async def run_paired_ab_verify(
     - `bf16_opt_in`: DecisionX Gate 1 bounds (`max_tvd < 0.02`, `mean_tvd < 0.005`, `top1_moved_count == 0`).
     - `default_parity`: strict exactness (`max_tvd <= 1e-5`, `top1_moved_count == 0`) AND latency
       regression gate (`latency_regression_pct <= max_latency_regression_pct`, default `2.0`%).
+
+    Runs `warmup_per_workload` untimed warmup bundle(s) per distinct workload shape against both
+    endpoints before timed measurement to exclude cold-compile overhead from latency means.
     """
     if mode not in ("fp32_exact", "bf16_opt_in", "default_parity"):
         raise ValueError(
@@ -432,6 +436,10 @@ async def run_paired_ab_verify(
         )
     if not workloads:
         raise ValueError("workloads must be non-empty")
+    if bundles_per_workload < 1:
+        raise ValueError("bundles_per_workload must be >= 1")
+    if warmup_per_workload < 0:
+        raise ValueError("warmup_per_workload must be >= 0")
 
     base_ep = adapter.resolve_url(baseline_url)
     cand_ep = adapter.resolve_url(candidate_url)
@@ -440,8 +448,18 @@ async def run_paired_ab_verify(
     provider = corpus or PublicCorpusProvider()
 
     resolved_wls = [resolve_workload(w).workload_id for w in workloads]
+    warmup_bundles: list[DecisionBundle] = []
     test_bundles: list[DecisionBundle] = []
     for wl_idx, wl_id in enumerate(resolved_wls):
+        if warmup_per_workload > 0:
+            warmup_bundles.extend(
+                generate_workload_bundles(
+                    wl_id,
+                    num_requests=warmup_per_workload,
+                    seed=seed + 999_001 + wl_idx * 1000,
+                    corpus=provider,
+                )
+            )
         test_bundles.extend(
             generate_workload_bundles(
                 wl_id,
@@ -458,6 +476,17 @@ async def run_paired_ab_verify(
     cand_latencies_ms: list[float] = []
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
+        # Untimed warmup per distinct workload shape against both endpoints (absorbs cold-compile latency).
+        for warm_bundle in warmup_bundles:
+            try:
+                await _post_bundle(session, base_ep, adapter, model, warm_bundle, headers=headers)
+            except Exception:
+                pass
+            try:
+                await _post_bundle(session, cand_ep, adapter, cand_model, warm_bundle, headers=cand_hdrs)
+            except Exception:
+                pass
+
         for idx, bundle in enumerate(test_bundles):
             try:
                 if idx % 2 == 0:

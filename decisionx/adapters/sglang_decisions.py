@@ -15,6 +15,8 @@ class SGLangDecisionsAdapter(DecisionAdapter):
     default_endpoint_path = "/v1/decisions"
 
     def build_payload(self, model: str, bundle: DecisionBundle) -> dict[str, Any]:
+        if bundle.media is not None:
+            raise ValueError("SGLangDecisionsAdapter does not support multimodal bundles (bundle.media is set)")
         qlist: list[dict[str, Any]] = []
         for q in bundle.questions:
             if q.qtype == "noul":

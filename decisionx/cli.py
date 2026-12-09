@@ -166,6 +166,7 @@ def _load_verify_json(
     CalibrationResult | None,
     ReferenceQualityResult | None,
     CrossEndpointParityResult | None,
+    PairedABVerifyResult | None,
     dict,
 ]:
     raw = json.loads(path.read_text())
@@ -183,10 +184,15 @@ def _load_verify_json(
         if raw.get("reference_parity") is not None
         else None
     )
+    pab = (
+        PairedABVerifyResult.model_validate(raw["paired_ab"])
+        if raw.get("paired_ab") is not None
+        else None
+    )
     meta = raw.get("metadata")
     if not isinstance(meta, dict):
         raise ValueError(f"--verify-json file '{path}' is missing required provenance 'metadata'")
-    return ex, cal, rq, rp, meta
+    return ex, cal, rq, rp, pab, meta
 
 
 def _validate_verify_provenance(
@@ -386,10 +392,11 @@ def main(argv: list[str] | None = None) -> int:
             CalibrationResult | None,
             ReferenceQualityResult | None,
             CrossEndpointParityResult | None,
+            PairedABVerifyResult | None,
         ] | None = None
         if args.verify_json is not None:
             try:
-                ex_v, cal_v, rq_v, rp_v, meta_v = _load_verify_json(args.verify_json)
+                ex_v, cal_v, rq_v, rp_v, pab_v, meta_v = _load_verify_json(args.verify_json)
                 _validate_verify_provenance(
                     args.verify_json,
                     meta_v,
@@ -413,13 +420,14 @@ def main(argv: list[str] | None = None) -> int:
                         calibration=cal_v,
                         reference_quality=rq_v,
                         reference_parity=rp_v,
+                        paired_ab=pab_v,
                     )
                     if not pre_gates.is_certified:
                         raise ValueError(
                             f"--verify-json '{args.verify_json}' does not satisfy --require-certified "
-                            "(requires passed exactness/reference gates and full S1MB calibration with n>=100)"
+                            "(requires passed exactness/reference/paired-AB gates and full S1MB calibration with n>=100)"
                         )
-                preloaded_verify = (ex_v, cal_v, rq_v, rp_v)
+                preloaded_verify = (ex_v, cal_v, rq_v, rp_v, pab_v)
             except (OSError, ValueError) as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
@@ -438,11 +446,13 @@ def main(argv: list[str] | None = None) -> int:
             cal_res = None
             rq_res = None
             rp_res = None
+            pab_res = None
             if preloaded_verify is not None:
-                ex_res, cal_res, rq_res, rp_res = preloaded_verify
+                ex_res, cal_res, rq_res, rp_res, pab_res = preloaded_verify
                 print(
                     f"[Loaded --verify-json {args.verify_json}] "
                     f"exactness_pass={ex_res.passed if ex_res else None} "
+                    f"paired_ab_pass={pab_res.passed if pab_res else None} "
                     f"cal_suite={cal_res.suite if cal_res else None} (n={cal_res.num_cases if cal_res else 0})",
                     flush=True,
                 )
@@ -520,6 +530,7 @@ def main(argv: list[str] | None = None) -> int:
                 calibration=cal_res,
                 reference_quality=rq_res,
                 reference_parity=rp_res,
+                paired_ab=pab_res,
                 out_dir=args.out_dir,
                 export_raw_latencies=args.export_raw_latencies,
             )

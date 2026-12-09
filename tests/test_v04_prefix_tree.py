@@ -12,12 +12,14 @@ from aiohttp import web
 from PIL import Image
 import pytest
 
-from decisionx.adapters import SystemOneAdapter
+from decisionx.adapters import SGLangDecisionsAdapter, SystemOneAdapter
 from decisionx.adapters.base import CanonicalQuestion, DecisionBundle
-from decisionx.bench import run_benchmark_sweep
+from decisionx.bench import _round_to_group_unit, run_benchmark_sweep
 from decisionx.cli import main as cli_main
 from decisionx.schema import (
+    CalibrationResult,
     EngineSpec,
+    ExactnessGateResult,
     HardwareSpec,
     ModelSpec,
     PairedABVerifyResult,
@@ -27,6 +29,7 @@ from decisionx.schema import (
 from decisionx.verify import run_exactness_gate, run_paired_ab_verify
 from decisionx.workloads import (
     WORKLOADS,
+    PublicCorpusProvider,
     generate_agent_loop_bundles,
     generate_multimodal_gui_bundles,
     generate_shared_rubric_burst_bundles,
@@ -48,13 +51,19 @@ async def _start_ab_mock_server(
     prob_bias: float = 0.0,
     flip_top1: bool = False,
     delay_sec: float = 0.0,
+    first_delay_sec: float = 0.0,
     ignore_media: bool = False,
     received_payloads: list[dict] | None = None,
 ):
     """Local aiohttp mock /v1/systemone server for paired A/B and benchmark tests."""
+    call_count = 0
 
     async def handle(request: web.Request) -> web.Response:
-        if delay_sec > 0:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1 and first_delay_sec > 0:
+            await asyncio.sleep(first_delay_sec)
+        elif delay_sec > 0:
             await asyncio.sleep(delay_sec)
         body = await request.json()
         if received_payloads is not None:
@@ -243,14 +252,18 @@ def test_w6_multimodal_gui_offline_png_and_adapter_serialization():
     assert [b.context for b in m1] == [b.context for b in m2]
     assert [b.media for b in m1] == [b.media for b in m2]
 
-    # Every bundle has <image:1>, non-empty media, and decodable valid PIL PNGs
+    # Every bundle has <image:1>, non-empty media, and canonical data:image/png;base64,... URIs
     for b in m1:
         assert "<image:1>" in b.context
         assert b.media is not None and len(b.media) >= 1
         for item in b.media:
+            assert set(item.keys()) == {"type", "data"}
             assert item["type"] == "image"
-            assert item["mime_type"] == "image/png"
-            raw = base64.b64decode(item["data"])
+            assert "mime_type" not in item
+            assert isinstance(item["data"], str)
+            assert item["data"].startswith("data:image/png;base64,")
+            b64_payload = item["data"].split(",", 1)[1]
+            raw = base64.b64decode(b64_payload)
             assert raw.startswith(b"\x89PNG\r\n\x1a\n")
             with Image.open(io.BytesIO(raw)) as im:
                 assert im.format == "PNG"
@@ -618,6 +631,320 @@ def test_cli_verify_compare_url_modes(tmp_path: Path):
             await r_bad.cleanup()
 
         fut = asyncio.run_coroutine_threadsafe(_shutdown(), loop)
+        fut.result(timeout=10)
+        loop.call_soon_threadsafe(loop.stop)
+        th.join(timeout=10)
+        loop.close()
+
+
+# ---------------------------------------------------------------------------
+# Review Gate A regression tests
+# ---------------------------------------------------------------------------
+
+
+async def test_paired_ab_warmup_excludes_cold_compile_spike():
+    """Untimed warmup_per_workload=1 absorbs cold-compile spikes without affecting TVD coverage."""
+    adapter = SystemOneAdapter()
+    r_base, url_base = await _start_ab_mock_server(prob_bias=0.0, delay_sec=0.020)
+    r_cold_warmed, url_cold_warmed = await _start_ab_mock_server(
+        prob_bias=0.0, delay_sec=0.018, first_delay_sec=0.160
+    )
+    r_cold_unwarmed, url_cold_unwarmed = await _start_ab_mock_server(
+        prob_bias=0.0, delay_sec=0.018, first_delay_sec=0.160
+    )
+    try:
+        # Default warmup_per_workload=1 absorbs the 160ms cold-compile spike -> default_parity PASS
+        res_warmed = await run_paired_ab_verify(
+            baseline_url=url_base,
+            candidate_url=url_cold_warmed,
+            adapter=adapter,
+            model="mock-27b",
+            mode="default_parity",
+            workloads=("W1",),
+            bundles_per_workload=4,
+            max_latency_regression_pct=2.0,
+        )
+        assert res_warmed.passed is True
+        assert res_warmed.max_tvd == 0.0
+        assert res_warmed.num_bundles_checked == 4
+        assert res_warmed.num_questions_checked == 20
+        assert res_warmed.latency_regression_pct <= 2.0
+
+        # With warmup_per_workload=0, the 160ms spike lands in timed samples -> default_parity FAIL
+        res_unwarmed = await run_paired_ab_verify(
+            baseline_url=url_base,
+            candidate_url=url_cold_unwarmed,
+            adapter=adapter,
+            model="mock-27b",
+            mode="default_parity",
+            workloads=("W1",),
+            bundles_per_workload=4,
+            max_latency_regression_pct=2.0,
+            warmup_per_workload=0,
+        )
+        assert res_unwarmed.passed is False
+        assert res_unwarmed.latency_regression_pct > 2.0
+        assert any("latency_regression_pct" in msg for msg in res_unwarmed.failure_reasons)
+    finally:
+        await r_base.cleanup()
+        await r_cold_warmed.cleanup()
+        await r_cold_unwarmed.cleanup()
+
+
+async def test_paired_ab_rejects_zero_bundles_per_workload():
+    adapter = SystemOneAdapter()
+    with pytest.raises(ValueError, match="bundles_per_workload must be >= 1"):
+        await run_paired_ab_verify(
+            baseline_url="http://127.0.0.1:1",
+            candidate_url="http://127.0.0.1:2",
+            adapter=adapter,
+            model="mock-27b",
+            workloads=("W1",),
+            bundles_per_workload=0,
+        )
+    with pytest.raises(ValueError, match="warmup_per_workload must be >= 0"):
+        await run_paired_ab_verify(
+            baseline_url="http://127.0.0.1:1",
+            candidate_url="http://127.0.0.1:2",
+            adapter=adapter,
+            model="mock-27b",
+            workloads=("W1",),
+            bundles_per_workload=1,
+            warmup_per_workload=-1,
+        )
+
+
+def test_w5_probe_b_parent_turn_idx_across_step_counts():
+    """probe_b must always point to the final unedited grow turn for steps in (1, 2, 3, 5, 8)."""
+    for steps in (1, 2, 3, 5, 8):
+        bundles = generate_agent_loop_bundles(num_trajectories=1, steps=steps, seed=42)
+        by_turn = {b.metadata["turn_idx"]: b for b in bundles}
+        probe_b = next(b for b in bundles if b.bundle_id.endswith("_probe_b"))
+        parent = by_turn[probe_b.metadata["parent_turn_idx"]]
+        assert parent.metadata["turn_kind"] == "grow", f"steps={steps}: expected grow parent, got {parent.metadata}"
+        assert parent.metadata["step_idx"] == steps - 1
+        assert probe_b.context.startswith(parent.context)
+
+
+def test_w5_non_64_aligned_offsets_and_metadata_fidelity():
+    """W5 edits must avoid 64-aligned byte/char/token offsets across seeds and record actual_tok_off."""
+    for seed in (7, 21, 33, 42, 99):
+        bundles = generate_agent_loop_bundles(num_trajectories=2, steps=8, seed=seed)
+        by_turn = {(b.metadata["trajectory_id"], b.metadata["turn_idx"]): b for b in bundles}
+        edit_turns = [b for b in bundles if b.metadata["turn_kind"] == "mid_doc_edit"]
+        assert len(edit_turns) == 4
+        for eb in edit_turns:
+            c_off = eb.metadata["edit_char_offset"]
+            tok_off = eb.metadata["edit_offset"]
+            base_b = by_turn[(eb.metadata["trajectory_id"], eb.metadata["base_turn_idx"])]
+            byte_off = len(base_b.context[:c_off].encode("utf-8"))
+            assert c_off > 0 and c_off % 64 != 0, f"seed={seed}: c_off={c_off} is 64-aligned"
+            assert byte_off > 0 and byte_off % 64 != 0, f"seed={seed}: byte_off={byte_off} is 64-aligned"
+            assert tok_off > 0 and tok_off % 64 != 0, f"seed={seed}: tok_off={tok_off} is 64-aligned"
+            assert eb.context[:c_off] == base_b.context[:c_off]
+            assert eb.context[c_off:] != base_b.context[c_off:]
+
+    # Also verify exact-tokenizer path preserves actual token offset in metadata["edit_offset"]
+    provider = PublicCorpusProvider()
+    provider._encode = lambda s: [ord(ch) for ch in s]
+    provider._decode = lambda ids: "".join(chr(i) for i in ids)
+    tok_bundles = generate_agent_loop_bundles(
+        num_trajectories=1, steps=4, seed=7, corpus=provider, base_tokens=600, step_tokens=128
+    )
+    tok_by_turn = {b.metadata["turn_idx"]: b for b in tok_bundles}
+    for eb in (b for b in tok_bundles if b.metadata["turn_kind"] == "mid_doc_edit"):
+        c_off = eb.metadata["edit_char_offset"]
+        tok_off = eb.metadata["edit_offset"]
+        base_b = tok_by_turn[eb.metadata["base_turn_idx"]]
+        assert tok_off == len(provider._encode(base_b.context[:c_off]))
+        assert tok_off % 64 != 0
+        assert c_off % 64 != 0
+
+
+def test_sglang_decisions_adapter_rejects_multimodal_media():
+    adapter = SGLangDecisionsAdapter()
+    w6_bundle = generate_multimodal_gui_bundles(num_groups=1, seed=42)[0]
+    assert w6_bundle.media is not None
+    with pytest.raises(
+        ValueError,
+        match=r"SGLangDecisionsAdapter does not support multimodal bundles \(bundle\.media is set\)",
+    ):
+        adapter.build_payload("mock-vlm", w6_bundle)
+
+    # Text-only bundle still succeeds
+    text_bundle = DecisionBundle(
+        bundle_id="text_only",
+        context="plain text",
+        questions=[CanonicalQuestion("q1", "noul", "Is this text only?")],
+    )
+    payload = adapter.build_payload("mock-llm", text_bundle)
+    assert payload["model"] == "mock-llm"
+    assert payload["input"] == "plain text"
+
+
+def test_bench_group_rounding_and_small_min_requests():
+    assert _round_to_group_unit(10, "W4-shared-rubric-burst", min_requests=10) == 16
+    assert _round_to_group_unit(32, "W5-agent-loop-edits", min_requests=32) == 36
+    assert _round_to_group_unit(10, "W6-multimodal-gui-agent", min_requests=10) == 16
+    # Preserves small min_requests when below one natural group
+    assert _round_to_group_unit(4, "W4-shared-rubric-burst", min_requests=2) == 4
+    assert _round_to_group_unit(8, "W5-agent-loop-edits", min_requests=4) == 8
+    assert _round_to_group_unit(4, "W6-multimodal-gui-agent", min_requests=2) == 4
+    # Unstructured workloads unchanged
+    assert _round_to_group_unit(10, "W1-inline-triage", min_requests=10) == 10
+
+
+def test_bench_verify_json_preserves_failed_paired_ab(tmp_path: Path):
+    """`decisionx bench --verify-json` must preserve paired_ab and fail certification when paired_ab failed."""
+    import threading
+
+    ex = ExactnessGateResult(
+        num_bundles_checked=4,
+        num_questions_checked=20,
+        max_tvd=0.0,
+        mean_tvd=0.0,
+        max_abs_diff=0.0,
+        replicas_checked=1,
+        passed=True,
+    )
+    cal = CalibrationResult(
+        suite="hotchpotch/S1MB-english-v1",
+        num_cases=100,
+        accuracy=0.92,
+        brier_score=0.06,
+        ece=0.02,
+    )
+    failed_pab = PairedABVerifyResult(
+        mode="fp32_exact",
+        workloads=["W4-shared-rubric-burst"],
+        num_bundles_checked=4,
+        num_questions_checked=20,
+        max_tvd=0.005,
+        mean_tvd=0.002,
+        top1_moved_count=0,
+        baseline_mean_ms=10.0,
+        candidate_mean_ms=10.0,
+        speedup=1.0,
+        latency_regression_pct=0.0,
+        passed=False,
+        failure_reasons=["max_tvd=0.00500000 exceeds fp32_exact threshold 1e-05."],
+    )
+    verify_path = tmp_path / "verify_failed_pab.json"
+    verify_path.write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "model": "mock-27b",
+                    "adapter": "systemone",
+                    "workloads": ["W4-shared-rubric-burst"],
+                    "tp": 1,
+                    "dp": 1,
+                    "precision": "bf16",
+                },
+                "exactness": ex.model_dump(),
+                "calibration": cal.model_dump(),
+                "paired_ab": failed_pab.model_dump(),
+            },
+            indent=2,
+        )
+    )
+
+    # 1. --require-certified must reject immediately (exit code 2) due to failed paired_ab
+    rc_cert = cli_main(
+        [
+            "bench",
+            "--base-urls",
+            "http://127.0.0.1:1",
+            "--accelerator",
+            "nvidia-b200",
+            "--physical-chips",
+            "1",
+            "--engine",
+            "flide",
+            "--model",
+            "mock-27b",
+            "--precision",
+            "bf16",
+            "--tp",
+            "1",
+            "--dp",
+            "1",
+            "--workloads",
+            "W4",
+            "--conc-list",
+            "1",
+            "--min-requests",
+            "2",
+            "--warmup-requests",
+            "0",
+            "--verify-json",
+            str(verify_path),
+            "--require-certified",
+            "--out-dir",
+            str(tmp_path / "out_cert"),
+        ]
+    )
+    assert rc_cert == 2
+
+    # 2. Without --require-certified, bench embeds failed paired_ab, marks experimental, and exits 3
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    state: dict = {}
+
+    def _bg():
+        asyncio.set_event_loop(loop)
+        state["server"] = loop.run_until_complete(_start_ab_mock_server(prob_bias=0.0))
+        ready.set()
+        loop.run_forever()
+
+    th = threading.Thread(target=_bg, daemon=True)
+    th.start()
+    ready.wait(timeout=10)
+    runner, url = state["server"]
+    try:
+        out_dir = tmp_path / "out_bench"
+        rc_bench = cli_main(
+            [
+                "bench",
+                "--base-urls",
+                url,
+                "--accelerator",
+                "nvidia-b200",
+                "--physical-chips",
+                "1",
+                "--engine",
+                "flide",
+                "--model",
+                "mock-27b",
+                "--precision",
+                "bf16",
+                "--tp",
+                "1",
+                "--dp",
+                "1",
+                "--workloads",
+                "W4",
+                "--conc-list",
+                "1",
+                "--min-requests",
+                "2",
+                "--warmup-requests",
+                "0",
+                "--verify-json",
+                str(verify_path),
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+        assert rc_bench == 3
+        files = list(out_dir.glob("*.json"))
+        assert len(files) == 1
+        artifact = json.loads(files[0].read_text())
+        assert artifact["certification_tier"] == "experimental"
+        assert artifact["gates"]["paired_ab"] is not None
+        assert artifact["gates"]["paired_ab"]["passed"] is False
+    finally:
+        fut = asyncio.run_coroutine_threadsafe(runner.cleanup(), loop)
         fut.result(timeout=10)
         loop.call_soon_threadsafe(loop.stop)
         th.join(timeout=10)
