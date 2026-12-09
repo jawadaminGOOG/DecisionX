@@ -1,17 +1,29 @@
-"""Canonical DecisionX v1 stateless workload shapes and deterministic public-corpus payload builders."""
+"""Canonical DecisionX workload shapes (W1-W6) and deterministic public-corpus payload builders."""
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import random
+import re
 from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 from .adapters.base import CanonicalQuestion, DecisionBundle
+
+WorkloadId = Literal[
+    "W1-inline-triage",
+    "W2-policy-audit",
+    "W3-long-doc-eval",
+    "W4-shared-rubric-burst",
+    "W5-agent-loop-edits",
+    "W6-multimodal-gui-agent",
+]
 
 
 @dataclass(frozen=True)
 class WorkloadDefinition:
-    workload_id: Literal["W1-inline-triage", "W2-policy-audit", "W3-long-doc-eval"]
+    workload_id: WorkloadId
     short_name: str
     display_name: str
     context_tokens: int
@@ -19,6 +31,7 @@ class WorkloadDefinition:
     noul_count: int
     choice_count: int
     score_count: int
+    shared_prefix_tokens: int = 0
 
 
 WORKLOADS: dict[str, WorkloadDefinition] = {
@@ -52,6 +65,37 @@ WORKLOADS: dict[str, WorkloadDefinition] = {
         choice_count=6,
         score_count=4,
     ),
+    "W4-shared-rubric-burst": WorkloadDefinition(
+        workload_id="W4-shared-rubric-burst",
+        short_name="W4",
+        display_name="Shared-Rubric Burst (4k Rubric + 1k Doc · 5 Decisions)",
+        context_tokens=5120,
+        num_questions=5,
+        noul_count=3,
+        choice_count=2,
+        score_count=0,
+        shared_prefix_tokens=4096,
+    ),
+    "W5-agent-loop-edits": WorkloadDefinition(
+        workload_id="W5-agent-loop-edits",
+        short_name="W5",
+        display_name="Agent Loop + Mid-Doc Edits (4k→8k · 5 Decisions)",
+        context_tokens=4096,
+        num_questions=5,
+        noul_count=3,
+        choice_count=2,
+        score_count=0,
+    ),
+    "W6-multimodal-gui-agent": WorkloadDefinition(
+        workload_id="W6-multimodal-gui-agent",
+        short_name="W6",
+        display_name="Multimodal GUI Agent (Screenshots · 5 Decisions)",
+        context_tokens=1024,
+        num_questions=5,
+        noul_count=3,
+        choice_count=2,
+        score_count=0,
+    ),
 }
 
 WORKLOAD_ALIASES: dict[str, str] = {
@@ -67,13 +111,22 @@ WORKLOAD_ALIASES: dict[str, str] = {
     "W3": "W3-long-doc-eval",
     "16k_20q": "W3-long-doc-eval",
     "long-doc-eval": "W3-long-doc-eval",
+    "w4": "W4-shared-rubric-burst",
+    "W4": "W4-shared-rubric-burst",
+    "shared-rubric-burst": "W4-shared-rubric-burst",
+    "w5": "W5-agent-loop-edits",
+    "W5": "W5-agent-loop-edits",
+    "agent-loop-edits": "W5-agent-loop-edits",
+    "w6": "W6-multimodal-gui-agent",
+    "W6": "W6-multimodal-gui-agent",
+    "multimodal-gui-agent": "W6-multimodal-gui-agent",
 }
 
 
 def resolve_workload(name: str) -> WorkloadDefinition:
     key = WORKLOAD_ALIASES.get(name, name)
     if key not in WORKLOADS:
-        raise ValueError(f"Unknown workload '{name}'. Supported: {list(WORKLOADS)} (or W1, W2, W3)")
+        raise ValueError(f"Unknown workload '{name}'. Supported: {list(WORKLOADS)} (or W1..W6)")
     return WORKLOADS[key]
 
 
@@ -428,14 +481,428 @@ def build_questions(defn: WorkloadDefinition) -> list[CanonicalQuestion]:
     return questions
 
 
+def generate_shared_rubric_burst_bundles(
+    num_groups: int = 1,
+    group_size: int = 8,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+    rubric_tokens: int = 4096,
+    doc_tokens: int = 1024,
+) -> list[DecisionBundle]:
+    """W4: Generate groups of sibling documents sharing an identical rubric prefix + distinct tails."""
+    defn = WORKLOADS["W4-shared-rubric-burst"]
+    provider = corpus or PublicCorpusProvider()
+    questions = build_questions(defn)
+    bundles: list[DecisionBundle] = []
+    for group_idx in range(num_groups):
+        group_id = f"w4_g{group_idx:04d}"
+        rubric_prefix = provider.build_context(
+            rubric_tokens,
+            seed=seed + 100_003,
+            request_idx=group_idx,
+        )
+        for sibling_idx in range(group_size):
+            doc_tail = provider.build_context(
+                doc_tokens,
+                seed=seed + 200_009 + group_idx * 1009,
+                request_idx=sibling_idx,
+            )
+            ctx = f"{rubric_prefix}\n\n[Document {group_id}:{sibling_idx:02d}]\n{doc_tail}"
+            bundles.append(
+                DecisionBundle(
+                    bundle_id=f"{group_id}_s{sibling_idx:02d}",
+                    context=ctx,
+                    questions=questions,
+                    metadata={
+                        "workload_id": defn.workload_id,
+                        "context_tokens": rubric_tokens + doc_tokens,
+                        "shared_prefix_tokens": rubric_tokens,
+                        "doc_tokens": doc_tokens,
+                        "group_id": group_id,
+                        "sibling_idx": sibling_idx,
+                        "group_size": group_size,
+                        "rubric_prefix_chars": len(rubric_prefix),
+                    },
+                )
+            )
+    return bundles
+
+
+def _non_aligned_offset(desired: int, upper_bound: int, alignment: int = 64) -> int:
+    """Return a deterministic offset in (0, upper_bound) strictly not divisible by `alignment`."""
+    lo = min(17, max(1, upper_bound // 4))
+    hi = max(lo + 1, upper_bound - 32)
+    off = max(lo, min(desired, hi))
+    if off % alignment == 0:
+        off = off + 13 if (off + 13) < upper_bound else max(1, off - 13)
+    return off
+
+
+def _apply_mid_doc_edit(
+    text: str,
+    edit_offset: int,
+    edit_tag: str,
+    provider: PublicCorpusProvider,
+) -> tuple[str, int]:
+    """Splice a deterministic edit at non-64-aligned `edit_offset`, preserving the exact byte prefix."""
+    if provider._encode is not None and provider._decode is not None:
+        ids = provider._encode(text)
+        tok_off = _non_aligned_offset(edit_offset, len(ids))
+        prefix_text = provider._decode(ids[:tok_off])
+        edit_str = f" [{edit_tag} amended_policy_state] "
+        edit_ids = provider._encode(edit_str)
+        suffix_start = min(len(ids), tok_off + max(1, len(edit_ids)))
+        suffix_text = provider._decode(ids[suffix_start:])
+        return f"{prefix_text}{edit_str}{suffix_text}", len(prefix_text)
+
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    if len(spans) < 16:
+        c_pos = max(1, len(text) // 2)
+        return f"{text[:c_pos]} [{edit_tag} amended_policy_state] {text[c_pos:]}", c_pos
+
+    approx_word_off = int(round(edit_offset / _TOKENS_PER_WORD_ESTIMATE))
+    word_off = max(9, min(approx_word_off, len(spans) - 8))
+    if word_off % 64 == 0:
+        word_off = word_off + 1 if (word_off + 1) < len(spans) - 4 else word_off - 1
+    c_start = spans[word_off][0]
+    c_end = spans[min(len(spans) - 1, word_off + 2)][1]
+    edited = f"{text[:c_start]}[{edit_tag} amended_policy_state]{text[c_end:]}"
+    return edited, c_start
+
+
+def generate_agent_loop_bundles(
+    num_trajectories: int = 1,
+    steps: int = 8,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+    base_tokens: int = 4096,
+    step_tokens: int = 512,
+    include_edits: bool = True,
+    include_sibling_probes: bool = True,
+) -> list[DecisionBundle]:
+    """W5: Growing agent trajectories (4096->8192, +512/step) + non-64-aligned mid-doc edits + sibling probes."""
+    if steps < 1:
+        raise ValueError("steps must be >= 1")
+    defn = WORKLOADS["W5-agent-loop-edits"]
+    provider = corpus or PublicCorpusProvider()
+    questions = build_questions(defn)
+    bundles: list[DecisionBundle] = []
+
+    edit_after_a = min(2, steps - 1)
+    edit_after_b = min(4, steps - 1) if steps >= 4 else None
+
+    for traj_idx in range(num_trajectories):
+        traj_id = f"w5_traj_{traj_idx:04d}"
+        traj_seed = seed + 300_007 + traj_idx * 4099
+        turn_idx = 0
+
+        acc_ctx = provider.build_context(base_tokens, seed=traj_seed, request_idx=0)
+        cur_tokens = base_tokens
+
+        for step_idx in range(steps):
+            if step_idx > 0:
+                delta_chunk = provider.build_context(
+                    step_tokens,
+                    seed=traj_seed + 50_021,
+                    request_idx=step_idx,
+                )
+                acc_ctx = f"{acc_ctx}\n\n[Agent Step {step_idx:02d}]\n{delta_chunk}"
+                cur_tokens += step_tokens
+
+            bundles.append(
+                DecisionBundle(
+                    bundle_id=f"{traj_id}_t{turn_idx:02d}_grow_s{step_idx:02d}",
+                    context=acc_ctx,
+                    questions=questions,
+                    metadata={
+                        "workload_id": defn.workload_id,
+                        "trajectory_id": traj_id,
+                        "turn_idx": turn_idx,
+                        "step_idx": step_idx,
+                        "turn_kind": "grow",
+                        "edit_offset": None,
+                        "context_tokens": cur_tokens,
+                    },
+                )
+            )
+            grow_turn_idx = turn_idx
+            turn_idx += 1
+
+            # Deterministic non-64-aligned mid-document edit #1 + sibling follow-up probe #1
+            if step_idx == edit_after_a:
+                if include_edits:
+                    off_a = _non_aligned_offset(531 + traj_idx * 128, cur_tokens)
+                    edited_ctx, c_start = _apply_mid_doc_edit(
+                        acc_ctx, off_a, f"EDIT_{traj_id}_A_{off_a}", provider
+                    )
+                    bundles.append(
+                        DecisionBundle(
+                            bundle_id=f"{traj_id}_t{turn_idx:02d}_edit_a",
+                            context=edited_ctx,
+                            questions=questions,
+                            metadata={
+                                "workload_id": defn.workload_id,
+                                "trajectory_id": traj_id,
+                                "turn_idx": turn_idx,
+                                "turn_kind": "mid_doc_edit",
+                                "edit_offset": off_a,
+                                "edit_char_offset": c_start,
+                                "base_turn_idx": grow_turn_idx,
+                                "context_tokens": cur_tokens,
+                            },
+                        )
+                    )
+                    turn_idx += 1
+
+                if include_sibling_probes:
+                    probe_chunk_a = provider.build_context(
+                        step_tokens,
+                        seed=traj_seed + 70_001,
+                        request_idx=0,
+                    )
+                    probe_ctx_a = f"{acc_ctx}\n\n[Sibling Probe A]\n{probe_chunk_a}"
+                    bundles.append(
+                        DecisionBundle(
+                            bundle_id=f"{traj_id}_t{turn_idx:02d}_probe_a",
+                            context=probe_ctx_a,
+                            questions=questions,
+                            metadata={
+                                "workload_id": defn.workload_id,
+                                "trajectory_id": traj_id,
+                                "turn_idx": turn_idx,
+                                "turn_kind": "sibling_probe",
+                                "edit_offset": None,
+                                "parent_turn_idx": grow_turn_idx,
+                                "sibling_idx": 0,
+                                "context_tokens": cur_tokens + step_tokens,
+                            },
+                        )
+                    )
+                    turn_idx += 1
+
+            # Deterministic non-64-aligned mid-document edit #2 deeper in the trajectory
+            if include_edits and edit_after_b is not None and step_idx == edit_after_b:
+                off_b = _non_aligned_offset(2077 + traj_idx * 128, cur_tokens)
+                edited_ctx_b, c_start_b = _apply_mid_doc_edit(
+                    acc_ctx, off_b, f"EDIT_{traj_id}_B_{off_b}", provider
+                )
+                bundles.append(
+                    DecisionBundle(
+                        bundle_id=f"{traj_id}_t{turn_idx:02d}_edit_b",
+                        context=edited_ctx_b,
+                        questions=questions,
+                        metadata={
+                            "workload_id": defn.workload_id,
+                            "trajectory_id": traj_id,
+                            "turn_idx": turn_idx,
+                            "turn_kind": "mid_doc_edit",
+                            "edit_offset": off_b,
+                            "edit_char_offset": c_start_b,
+                            "base_turn_idx": grow_turn_idx,
+                            "context_tokens": cur_tokens,
+                        },
+                    )
+                )
+                turn_idx += 1
+
+        # Final sibling follow-up probe extending final growing step (+512 -> 8192 for default 8 steps)
+        if include_sibling_probes:
+            final_parent_idx = turn_idx - 1
+            probe_chunk_b = provider.build_context(
+                step_tokens,
+                seed=traj_seed + 70_001,
+                request_idx=1,
+            )
+            probe_ctx_b = f"{acc_ctx}\n\n[Sibling Probe B]\n{probe_chunk_b}"
+            bundles.append(
+                DecisionBundle(
+                    bundle_id=f"{traj_id}_t{turn_idx:02d}_probe_b",
+                    context=probe_ctx_b,
+                    questions=questions,
+                    metadata={
+                        "workload_id": defn.workload_id,
+                        "trajectory_id": traj_id,
+                        "turn_idx": turn_idx,
+                        "turn_kind": "sibling_probe",
+                        "edit_offset": None,
+                        "parent_turn_idx": final_parent_idx,
+                        "sibling_idx": 1,
+                        "context_tokens": cur_tokens + step_tokens,
+                    },
+                )
+            )
+            turn_idx += 1
+
+    return bundles
+
+
+def _render_deterministic_png_b64(seed_val: int, width: int = 64, height: int = 64) -> tuple[str, str]:
+    """Generate a deterministic small valid in-memory PNG screenshot (returns (b64_str, sha256_hex))."""
+    from PIL import Image, ImageDraw
+
+    rng = random.Random(seed_val)
+    bg = (rng.randrange(20, 235), rng.randrange(20, 235), rng.randrange(20, 235))
+    img = Image.new("RGB", (width, height), color=bg)
+    draw = ImageDraw.Draw(img)
+    header_col = (rng.randrange(10, 210), rng.randrange(10, 210), rng.randrange(10, 210))
+    draw.rectangle([0, 0, width - 1, max(8, height // 6)], fill=header_col)
+    for box_i in range(4):
+        x0 = 3 + ((box_i * (width // 4)) % max(1, width - 12))
+        y0 = max(10, height // 5) + rng.randrange(0, max(1, height // 2))
+        x1 = min(width - 2, x0 + max(8, width // 5))
+        y1 = min(height - 2, y0 + max(6, height // 6))
+        fill = (rng.randrange(0, 255), rng.randrange(0, 255), rng.randrange(0, 255))
+        draw.rectangle([x0, y0, x1, y1], fill=fill)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    raw = buf.getvalue()
+    return base64.b64encode(raw).decode("ascii"), hashlib.sha256(raw).hexdigest()
+
+
+def _png_media_item(b64_data: str) -> dict[str, Any]:
+    return {"type": "image", "mime_type": "image/png", "data": b64_data}
+
+
+def generate_multimodal_gui_bundles(
+    num_groups: int = 1,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+    image_size: tuple[int, int] = (64, 64),
+) -> list[DecisionBundle]:
+    """W6: Offline multimodal GUI agent bundles with deterministic PIL PNGs and `<image:1>` placeholders.
+
+    Each 8-bundle group covers:
+    - 2 shared-screenshot audit bundles (identical screenshot + `<image:1>`, distinct audit tails)
+    - 2 distinct-screenshot same-text bundles (byte-identical prompt text with `<image:1>`, distinct PNGs)
+    - 4 multi-turn GUI agent sequence bundles (growing turns sharing earlier screenshots verbatim)
+    """
+    defn = WORKLOADS["W6-multimodal-gui-agent"]
+    provider = corpus or PublicCorpusProvider()
+    questions = build_questions(defn)
+    width, height = image_size
+    bundles: list[DecisionBundle] = []
+
+    for group_idx in range(num_groups):
+        group_id = f"w6_g{group_idx:04d}"
+        base_seed = seed + 400_009 + group_idx * 8191
+
+        # 1. Shared screenshot audits (identical screenshot, different audit follow-ups)
+        shared_b64, shared_sha = _render_deterministic_png_b64(base_seed + 1, width=width, height=height)
+        shared_preamble = provider.build_context(512, seed=base_seed + 10, request_idx=0)
+        for audit_i in range(2):
+            audit_tail = provider.build_context(512, seed=base_seed + 20, request_idx=audit_i)
+            ctx = (
+                f"[GUI Audit {group_id}] Screen capture: <image:1>\n"
+                f"{shared_preamble}\n\n"
+                f"[Audit Check {audit_i:02d}]\n{audit_tail}"
+            )
+            bundles.append(
+                DecisionBundle(
+                    bundle_id=f"{group_id}_shared_audit_{audit_i:02d}",
+                    context=ctx,
+                    questions=questions,
+                    metadata={
+                        "workload_id": defn.workload_id,
+                        "group_id": group_id,
+                        "scenario": "shared_screenshot_audit",
+                        "image_sha256s": [shared_sha],
+                        "context_tokens": defn.context_tokens,
+                    },
+                    media=[_png_media_item(shared_b64)],
+                )
+            )
+
+        # 2. Distinct screenshots with byte-identical prompt text (catches text-only prefix-hash collisions)
+        same_text_body = provider.build_context(defn.context_tokens, seed=base_seed + 30, request_idx=0)
+        identical_prompt = f"[GUI Collision Check {group_id}] Inspect active viewport <image:1>\n{same_text_body}"
+        for pair_i in range(2):
+            img_b64, img_sha = _render_deterministic_png_b64(base_seed + 100 + pair_i, width=width, height=height)
+            bundles.append(
+                DecisionBundle(
+                    bundle_id=f"{group_id}_distinct_img_{pair_i:02d}",
+                    context=identical_prompt,
+                    questions=questions,
+                    metadata={
+                        "workload_id": defn.workload_id,
+                        "group_id": group_id,
+                        "scenario": "distinct_screenshot_same_text",
+                        "pair_id": f"{group_id}_same_text_pair",
+                        "pair_idx": pair_i,
+                        "image_sha256s": [img_sha],
+                        "context_tokens": defn.context_tokens,
+                    },
+                    media=[_png_media_item(img_b64)],
+                )
+            )
+
+        # 3. Multi-turn GUI agent screenshot sequence (4 turns sharing prefix text + prior screenshots)
+        seq_media: list[dict[str, Any]] = []
+        seq_shas: list[str] = []
+        seq_ctx = ""
+        gui_actions = (
+            "Open settings dashboard and inspect security status",
+            "Click access-control tab and review active API tokens",
+            "Filter recent login alerts by external IP addresses",
+            "Confirm remediation banner and verify audit export dialog",
+        )
+        for turn_i, action_desc in enumerate(gui_actions):
+            frame_b64, frame_sha = _render_deterministic_png_b64(base_seed + 200 + turn_i, width=width, height=height)
+            seq_media.append(_png_media_item(frame_b64))
+            seq_shas.append(frame_sha)
+            turn_chunk = provider.build_context(256, seed=base_seed + 300, request_idx=turn_i)
+            turn_block = (
+                f"[GUI Turn {turn_i:02d}] Screenshot <image:{turn_i + 1}> | Action: {action_desc}\n{turn_chunk}"
+            )
+            seq_ctx = turn_block if turn_i == 0 else f"{seq_ctx}\n\n{turn_block}"
+            bundles.append(
+                DecisionBundle(
+                    bundle_id=f"{group_id}_gui_turn_{turn_i:02d}",
+                    context=seq_ctx,
+                    questions=questions,
+                    metadata={
+                        "workload_id": defn.workload_id,
+                        "group_id": group_id,
+                        "scenario": "multi_turn_gui_sequence",
+                        "trajectory_id": f"{group_id}_gui_seq",
+                        "turn_idx": turn_i,
+                        "image_sha256s": list(seq_shas),
+                        "context_tokens": 256 * (turn_i + 1),
+                    },
+                    media=list(seq_media),
+                )
+            )
+
+    return bundles
+
+
 def generate_workload_bundles(
     workload: str | WorkloadDefinition,
     num_requests: int,
     seed: int = 42,
     corpus: PublicCorpusProvider | None = None,
 ) -> list[DecisionBundle]:
+    if num_requests <= 0:
+        return []
     defn = resolve_workload(workload) if isinstance(workload, str) else workload
     provider = corpus or PublicCorpusProvider()
+    if defn.workload_id == "W4-shared-rubric-burst":
+        num_groups = max(1, (num_requests + 7) // 8)
+        return generate_shared_rubric_burst_bundles(
+            num_groups=num_groups, group_size=8, seed=seed, corpus=provider
+        )[:num_requests]
+    if defn.workload_id == "W5-agent-loop-edits":
+        per_traj = 12
+        num_traj = max(1, (num_requests + per_traj - 1) // per_traj)
+        return generate_agent_loop_bundles(
+            num_trajectories=num_traj, steps=8, seed=seed, corpus=provider
+        )[:num_requests]
+    if defn.workload_id == "W6-multimodal-gui-agent":
+        per_group = 8
+        num_groups = max(1, (num_requests + per_group - 1) // per_group)
+        return generate_multimodal_gui_bundles(
+            num_groups=num_groups, seed=seed, corpus=provider
+        )[:num_requests]
+
     questions = build_questions(defn)
     bundles: list[DecisionBundle] = []
     for idx in range(num_requests):

@@ -26,7 +26,44 @@ from .schema import (
     VerificationGates,
     WorkloadSpec,
 )
-from .workloads import PublicCorpusProvider, WorkloadDefinition, generate_workload_bundles, resolve_workload
+from .workloads import (
+    PublicCorpusProvider,
+    WorkloadDefinition,
+    generate_agent_loop_bundles,
+    generate_multimodal_gui_bundles,
+    generate_shared_rubric_burst_bundles,
+    generate_workload_bundles,
+    resolve_workload,
+)
+
+
+def _generate_bench_bundles(
+    defn: WorkloadDefinition,
+    num_requests: int,
+    seed: int,
+    corpus: PublicCorpusProvider,
+) -> list[DecisionBundle]:
+    """Generate benchmark bundles using the workload-specific burst/trajectory/multimodal builder."""
+    if num_requests <= 0:
+        return []
+    if defn.workload_id == "W4-shared-rubric-burst":
+        num_groups = max(1, (num_requests + 7) // 8)
+        return generate_shared_rubric_burst_bundles(
+            num_groups=num_groups, group_size=8, seed=seed, corpus=corpus
+        )[:num_requests]
+    if defn.workload_id == "W5-agent-loop-edits":
+        per_traj = 12
+        num_traj = max(1, (num_requests + per_traj - 1) // per_traj)
+        return generate_agent_loop_bundles(
+            num_trajectories=num_traj, steps=8, seed=seed, corpus=corpus
+        )[:num_requests]
+    if defn.workload_id == "W6-multimodal-gui-agent":
+        per_group = 8
+        num_groups = max(1, (num_requests + per_group - 1) // per_group)
+        return generate_multimodal_gui_bundles(
+            num_groups=num_groups, seed=seed, corpus=corpus
+        )[:num_requests]
+    return generate_workload_bundles(defn, num_requests=num_requests, seed=seed, corpus=corpus)
 
 
 def _slug(value: str) -> str:
@@ -119,16 +156,19 @@ async def _run_closed_loop_point(
 
     # Pre-generate initial unique batch; spawn disjoint child seeds dynamically if min_duration_sec > 0
     extra_seq = np.random.SeedSequence(point_seed)
-    bundles = generate_workload_bundles(defn, num_requests=target_min_req, seed=point_seed, corpus=provider)
+    bundles = _generate_bench_bundles(defn, num_requests=target_min_req, seed=point_seed, corpus=provider)
     next_idx = 0
 
     def _next_bundle() -> DecisionBundle:
         nonlocal next_idx, bundles
         if next_idx >= len(bundles):
             extra_seed = int(extra_seq.spawn(1)[0].generate_state(1, dtype=np.uint32)[0])
-            extra = generate_workload_bundles(
+            extra_count = max(concurrency * 4, 16)
+            if defn.workload_id == "W4-shared-rubric-burst":
+                extra_count = ((extra_count + 7) // 8) * 8
+            extra = _generate_bench_bundles(
                 defn,
-                num_requests=max(concurrency * 4, 16),
+                num_requests=extra_count,
                 seed=extra_seed,
                 corpus=provider,
             )
@@ -198,7 +238,7 @@ async def _run_open_loop_point(
     """Open-loop Poisson arrival run (eliminates coordinated omission for online latency evaluation)."""
     duration_target = max(min_duration_sec, min_requests / max(arrival_rate_rps, 1e-6))
     est_requests = max(min_requests, int(arrival_rate_rps * duration_target))
-    bundles = generate_workload_bundles(defn, num_requests=est_requests, seed=point_seed, corpus=provider)
+    bundles = _generate_bench_bundles(defn, num_requests=est_requests, seed=point_seed, corpus=provider)
 
     rng = random.Random(point_seed + 17)
     offsets: list[float] = []
@@ -304,7 +344,7 @@ async def run_benchmark_sweep(
                 point_seed = int(run_seq.generate_state(1, dtype=np.uint32)[0])
                 num_warm = max(warmup_requests, len(endpoints)) if (warmup_requests > 0 and trial_id == 1) else 0
                 pt_warm = (
-                    generate_workload_bundles(
+                    _generate_bench_bundles(
                         defn,
                         num_requests=num_warm,
                         seed=warmup_seed,
