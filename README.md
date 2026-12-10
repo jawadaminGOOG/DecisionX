@@ -8,6 +8,21 @@ For the complete design specification, read [**docs/RFC-001-decisionx.md**](docs
 
 ---
 
+## What's New in `v0.4`
+
+`v0.4` extends DecisionX beyond stateless text prompts (`W1–W3`) to evaluate **prefix-tree sharing, multi-turn agent caches, and multimodal screenshot reuse** under the same strict Gate 1 / Gate 2 integrity contract:
+
+1. **Three New Workloads (`W4–W6`):**
+   - **`W4-shared-rubric-burst`:** Concurrent requests sharing a long compliance rubric/system prompt across distinct documents, measuring cross-request prefix-tree amortization.
+   - **`W5-agent-loop-edits`:** Multi-turn incremental agent trajectories with mid-trajectory branch edits, measuring Patricia prefix reuse, cache HBM footprint, and rollback correctness.
+   - **`W6-multimodal-gui-agent`:** Deterministic offline PNG screenshots (`<image:1>..N`) covering shared-screenshot audits, **byte-identical text with distinct images** (catching silent `<|image_pad|>` cross-image aliasing), and accumulating multi-turn GUI trajectories.
+2. **Paired A/B Verification (`decisionx verify --baseline-url ... --candidate-url ...`):** Compares default-off vs. experimental serving flags end-to-end across `W1–W6`, checking max/mean TVD, zero decision flips, and latency regressions per workload.
+3. **First Certified `v0.4` Cross-Silicon Results (`OmniJev/OneJev1.6-4B`, `BF16`):**
+   - **NVIDIA H100 80GB (live HTTP `W1–W6`, 36 bundles / 330 questions):** Gate 1 **PASS** (`max TVD = 0.004985`, `0` flips), Gate 2 **`100%` accuracy** (`0.00121` Brier); `W4` `49.7 → 433.8 d/s` (`8.73x`); `W5` HBM cut `-54%` (`fp32`) / `-67%` (`bf16`); live multimodal `W6` `0.000000` max diff (`0` flips).
+   - **Cloud TPU v7x Ironwood (`flide-torchtpu`, custom `gdn_pallas` + `TpuVisionTower`):** `W4` `21.0 → 235.5 d/s/core` (`11.19x`, `0` flips) and `282.6 d/s/chip` full-chip `DP=2` (`9.32x`); `W5` `1.43x` faster (`0` flips); live multimodal `W6` cached screenshot `43.5 → 19.8 ms` (`2.20x` faster, `0.0025` cross-silicon parity vs. H100).
+
+---
+
 ## What an Infrastructure Engineer Gets Out of DecisionX
 
 Evaluating hardware and serving software for decision models usually requires piecing together mismatched scripts and unverified throughput claims. DecisionX answers three concrete engineering questions in a single view:
@@ -112,12 +127,11 @@ Explore the complete reproducible result directories, CSV tables, and calibratio
 
 ---
 
-## 5. Planned for Version 2 & Community Contributions
+## 5. Planned & Community Contributions
 
-- **Multi-turn incremental agent sessions** with standardized concurrent session counts and cache-eviction rules.
-- **Multimodal UI and screenshot triage** workloads for vision-capable System-One models.
 - **Optional cost and power overlays** (`$/1M decisions` and `decisions/sec/kW`) using transparent public pricing.
 - **Expanded architectures and wire adapters** (MoE decision models, vLLM scoring endpoints, and additional hardware baselines).
+- **Large-scale multi-replica prefix-affinity routing** sweeps comparing prefix-aware load balancing across DP pools.
 
 ---
 

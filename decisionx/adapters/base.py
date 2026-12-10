@@ -25,6 +25,7 @@ class DecisionBundle:
     context: str
     questions: list[CanonicalQuestion]
     metadata: dict[str, Any] = field(default_factory=dict)
+    media: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

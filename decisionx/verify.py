@@ -6,8 +6,9 @@ import hashlib
 import json
 import math
 import re
+import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 
@@ -16,6 +17,7 @@ from .schema import (
     CalibrationResult,
     CrossEndpointParityResult,
     ExactnessGateResult,
+    PairedABVerifyResult,
     ReferenceQualityResult,
     StateForkingEfficiency,
 )
@@ -143,6 +145,7 @@ async def run_exactness_gate(
                     bundle_id=f"{bundle.bundle_id}_iso_{q.qid}",
                     context=bundle.context,
                     questions=[q],
+                    media=bundle.media,
                 )
                 t_iso = loop.time()
                 iso_resp = await _post_bundle(session, endpoint, adapter, model, iso_bundle, headers=headers)
@@ -169,6 +172,7 @@ async def run_exactness_gate(
                         bundle_id=f"{bundle.bundle_id}_cold_iso_{q.qid}",
                         context=_salt_context_in_place(bundle.context, f"{b_idx}:{q.qid}"),
                         questions=[q],
+                        media=bundle.media,
                     )
                     t_cold = loop.time()
                     await _post_bundle(session, endpoint, adapter, model, cold_bundle, headers=headers)
@@ -386,6 +390,194 @@ async def run_cross_endpoint_parity(
         tvd_threshold=tvd_threshold,
         mean_tvd_threshold=mean_tvd_threshold,
         passed=passed,
+    )
+
+
+async def run_paired_ab_verify(
+    baseline_url: str,
+    candidate_url: str,
+    adapter: DecisionAdapter,
+    model: str,
+    mode: Literal["fp32_exact", "bf16_opt_in", "default_parity"] = "fp32_exact",
+    workloads: tuple[str, ...] = (
+        "W1-inline-triage",
+        "W2-policy-audit",
+        "W3-long-doc-eval",
+        "W4-shared-rubric-burst",
+        "W5-agent-loop-edits",
+        "W6-multimodal-gui-agent",
+    ),
+    bundles_per_workload: int = 8,
+    tvd_threshold: float | None = None,
+    mean_tvd_threshold: float | None = None,
+    max_latency_regression_pct: float = 2.0,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+    timeout_sec: float = 900.0,
+    headers: dict[str, str] | None = None,
+    candidate_headers: dict[str, str] | None = None,
+    candidate_model: str | None = None,
+    warmup_per_workload: int = 1,
+) -> PairedABVerifyResult:
+    """Compare a baseline endpoint (flag OFF) against a candidate endpoint across W1-W6.
+
+    Modes:
+    - `fp32_exact`: strict exactness (`max_tvd <= tvd_threshold`, default `1e-5`, `top1_moved_count == 0`).
+    - `bf16_opt_in`: DecisionX Gate 1 bounds (`max_tvd < 0.02`, `mean_tvd < 0.005`, `top1_moved_count == 0`).
+    - `default_parity`: strict exactness (`max_tvd <= 1e-5`, `top1_moved_count == 0`) AND latency
+      regression gate (`latency_regression_pct <= max_latency_regression_pct`, default `2.0`%).
+
+    Runs `warmup_per_workload` untimed warmup bundle(s) per distinct workload shape against both
+    endpoints before timed measurement to exclude cold-compile overhead from latency means.
+    """
+    if mode not in ("fp32_exact", "bf16_opt_in", "default_parity"):
+        raise ValueError(
+            f"Unsupported compare mode '{mode}'. Supported: fp32_exact, bf16_opt_in, default_parity"
+        )
+    if not workloads:
+        raise ValueError("workloads must be non-empty")
+    if bundles_per_workload < 1:
+        raise ValueError("bundles_per_workload must be >= 1")
+    if warmup_per_workload < 0:
+        raise ValueError("warmup_per_workload must be >= 0")
+
+    base_ep = adapter.resolve_url(baseline_url)
+    cand_ep = adapter.resolve_url(candidate_url)
+    cand_model = candidate_model or model
+    cand_hdrs = candidate_headers if candidate_headers is not None else headers
+    provider = corpus or PublicCorpusProvider()
+
+    resolved_wls = [resolve_workload(w).workload_id for w in workloads]
+    warmup_bundles: list[DecisionBundle] = []
+    test_bundles: list[DecisionBundle] = []
+    for wl_idx, wl_id in enumerate(resolved_wls):
+        if warmup_per_workload > 0:
+            warmup_bundles.extend(
+                generate_workload_bundles(
+                    wl_id,
+                    num_requests=warmup_per_workload,
+                    seed=seed + 999_001 + wl_idx * 1000,
+                    corpus=provider,
+                )
+            )
+        test_bundles.extend(
+            generate_workload_bundles(
+                wl_id,
+                num_requests=bundles_per_workload,
+                seed=seed + 777 + wl_idx * 1000,
+                corpus=provider,
+            )
+        )
+
+    tvds: list[float] = []
+    moved_count = 0
+    nonfinite_count = 0
+    base_latencies_ms: list[float] = []
+    cand_latencies_ms: list[float] = []
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as session:
+        # Untimed warmup per distinct workload shape against both endpoints (absorbs cold-compile latency).
+        for warm_bundle in warmup_bundles:
+            try:
+                await _post_bundle(session, base_ep, adapter, model, warm_bundle, headers=headers)
+            except Exception:
+                pass
+            try:
+                await _post_bundle(session, cand_ep, adapter, cand_model, warm_bundle, headers=cand_hdrs)
+            except Exception:
+                pass
+
+        for idx, bundle in enumerate(test_bundles):
+            try:
+                if idx % 2 == 0:
+                    t0 = time.perf_counter()
+                    base_resp = await _post_bundle(session, base_ep, adapter, model, bundle, headers=headers)
+                    base_ms = (time.perf_counter() - t0) * 1000.0
+
+                    t1 = time.perf_counter()
+                    cand_resp = await _post_bundle(session, cand_ep, adapter, cand_model, bundle, headers=cand_hdrs)
+                    cand_ms = (time.perf_counter() - t1) * 1000.0
+                else:
+                    t1 = time.perf_counter()
+                    cand_resp = await _post_bundle(session, cand_ep, adapter, cand_model, bundle, headers=cand_hdrs)
+                    cand_ms = (time.perf_counter() - t1) * 1000.0
+
+                    t0 = time.perf_counter()
+                    base_resp = await _post_bundle(session, base_ep, adapter, model, bundle, headers=headers)
+                    base_ms = (time.perf_counter() - t0) * 1000.0
+            except Exception:
+                nonfinite_count += 1
+                continue
+
+            base_latencies_ms.append(base_ms)
+            cand_latencies_ms.append(cand_ms)
+
+            for q in bundle.questions:
+                p_base = base_resp.probabilities[q.qid]
+                p_cand = cand_resp.probabilities[q.qid]
+                if not all(math.isfinite(v) for v in p_base.values()) or not all(
+                    math.isfinite(v) for v in p_cand.values()
+                ):
+                    nonfinite_count += 1
+                    continue
+                tvds.append(total_variation_distance(p_base, p_cand))
+                if top1_moved(p_base, p_cand):
+                    moved_count += 1
+
+    max_tvd = max(tvds) if tvds else 0.0
+    mean_tvd = (sum(tvds) / len(tvds)) if tvds else 0.0
+    baseline_mean_ms = (sum(base_latencies_ms) / len(base_latencies_ms)) if base_latencies_ms else 0.0
+    candidate_mean_ms = (sum(cand_latencies_ms) / len(cand_latencies_ms)) if cand_latencies_ms else 0.0
+    speedup = (baseline_mean_ms / candidate_mean_ms) if candidate_mean_ms > 0.0 else 0.0
+    latency_regression_pct = (
+        ((candidate_mean_ms - baseline_mean_ms) / baseline_mean_ms) * 100.0
+        if baseline_mean_ms > 0.0
+        else 0.0
+    )
+
+    failure_reasons: list[str] = []
+    if len(tvds) == 0:
+        failure_reasons.append("No valid question probability pairs were evaluated.")
+    if nonfinite_count > 0:
+        failure_reasons.append(f"Encountered {nonfinite_count} non-finite or failed bundle/question evaluation(s).")
+    if moved_count > 0:
+        failure_reasons.append(f"top1_moved_count={moved_count} (expected 0).")
+
+    if mode == "fp32_exact":
+        eff_tvd = 1e-5 if tvd_threshold is None else tvd_threshold
+        if max_tvd > eff_tvd:
+            failure_reasons.append(f"max_tvd={max_tvd:.8f} exceeds fp32_exact threshold {eff_tvd:g}.")
+    elif mode == "bf16_opt_in":
+        eff_tvd = 0.02 if tvd_threshold is None else tvd_threshold
+        eff_mean = 0.005 if mean_tvd_threshold is None else mean_tvd_threshold
+        if max_tvd >= eff_tvd:
+            failure_reasons.append(f"max_tvd={max_tvd:.6f} >= bf16_opt_in threshold {eff_tvd:g}.")
+        if mean_tvd >= eff_mean:
+            failure_reasons.append(f"mean_tvd={mean_tvd:.6f} >= bf16_opt_in mean threshold {eff_mean:g}.")
+    elif mode == "default_parity":
+        eff_tvd = 1e-5 if tvd_threshold is None else tvd_threshold
+        if max_tvd > eff_tvd:
+            failure_reasons.append(f"max_tvd={max_tvd:.8f} exceeds default_parity threshold {eff_tvd:g}.")
+        if latency_regression_pct > max_latency_regression_pct:
+            failure_reasons.append(
+                f"latency_regression_pct={latency_regression_pct:.2f}% exceeds "
+                f"max_latency_regression_pct={max_latency_regression_pct:.2f}%."
+            )
+
+    return PairedABVerifyResult(
+        mode=mode,
+        workloads=resolved_wls,
+        num_bundles_checked=len(test_bundles),
+        num_questions_checked=len(tvds),
+        max_tvd=round(max_tvd, 8),
+        mean_tvd=round(mean_tvd, 8),
+        top1_moved_count=moved_count,
+        baseline_mean_ms=round(baseline_mean_ms, 3),
+        candidate_mean_ms=round(candidate_mean_ms, 3),
+        speedup=round(speedup, 4),
+        latency_regression_pct=round(latency_regression_pct, 3),
+        passed=(len(failure_reasons) == 0),
+        failure_reasons=failure_reasons,
     )
 
 

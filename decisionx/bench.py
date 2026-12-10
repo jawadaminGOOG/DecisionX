@@ -20,13 +20,34 @@ from .schema import (
     ExactnessGateResult,
     HardwareSpec,
     ModelSpec,
+    PairedABVerifyResult,
     ParallelismSpec,
     PerformanceMetrics,
     ReferenceQualityResult,
     VerificationGates,
     WorkloadSpec,
 )
-from .workloads import PublicCorpusProvider, WorkloadDefinition, generate_workload_bundles, resolve_workload
+from .workloads import (
+    PublicCorpusProvider,
+    WorkloadDefinition,
+    generate_workload_bundles,
+    resolve_workload,
+)
+
+# Natural group / trajectory bundle counts for structured prefix-tree workloads.
+_WORKLOAD_GROUP_UNIT: dict[str, int] = {
+    "W4-shared-rubric-burst": 8,
+    "W5-agent-loop-edits": 12,
+    "W6-multimodal-gui-agent": 8,
+}
+
+
+def _round_to_group_unit(count: int, workload_id: str, min_requests: int) -> int:
+    """Round `count` up to the workload's natural group/trajectory unit when `min_requests >= unit`."""
+    unit = _WORKLOAD_GROUP_UNIT.get(workload_id, 1)
+    if unit <= 1 or min_requests < unit:
+        return count
+    return ((count + unit - 1) // unit) * unit
 
 
 def _slug(value: str) -> str:
@@ -116,6 +137,7 @@ async def _run_closed_loop_point(
         if (min_duration_sec > 0 and defn.context_tokens >= 16384)
         else max(min_requests, concurrency * 4)
     )
+    target_min_req = _round_to_group_unit(target_min_req, defn.workload_id, min_requests)
 
     # Pre-generate initial unique batch; spawn disjoint child seeds dynamically if min_duration_sec > 0
     extra_seq = np.random.SeedSequence(point_seed)
@@ -126,9 +148,10 @@ async def _run_closed_loop_point(
         nonlocal next_idx, bundles
         if next_idx >= len(bundles):
             extra_seed = int(extra_seq.spawn(1)[0].generate_state(1, dtype=np.uint32)[0])
+            extra_count = _round_to_group_unit(max(concurrency * 4, 16), defn.workload_id, min_requests)
             extra = generate_workload_bundles(
                 defn,
-                num_requests=max(concurrency * 4, 16),
+                num_requests=extra_count,
                 seed=extra_seed,
                 corpus=provider,
             )
@@ -198,6 +221,7 @@ async def _run_open_loop_point(
     """Open-loop Poisson arrival run (eliminates coordinated omission for online latency evaluation)."""
     duration_target = max(min_duration_sec, min_requests / max(arrival_rate_rps, 1e-6))
     est_requests = max(min_requests, int(arrival_rate_rps * duration_target))
+    est_requests = _round_to_group_unit(est_requests, defn.workload_id, min_requests)
     bundles = generate_workload_bundles(defn, num_requests=est_requests, seed=point_seed, corpus=provider)
 
     rng = random.Random(point_seed + 17)
@@ -269,6 +293,7 @@ async def run_benchmark_sweep(
     calibration: CalibrationResult | None = None,
     reference_quality: ReferenceQualityResult | None = None,
     reference_parity: CrossEndpointParityResult | None = None,
+    paired_ab: PairedABVerifyResult | None = None,
     out_dir: Path | None = None,
     timeout_sec: float = 900.0,
     headers: dict[str, str] | None = None,
@@ -359,6 +384,7 @@ async def run_benchmark_sweep(
                     calibration=calibration,
                     reference_quality=reference_quality,
                     reference_parity=reference_parity,
+                    paired_ab=paired_ab,
                 )
                 tier = "certified" if (gates.is_certified and provider.exact_tokenization) else "experimental"
 

@@ -17,6 +17,7 @@ from .schema import (
     ExactnessGateResult,
     HardwareSpec,
     ModelSpec,
+    PairedABVerifyResult,
     ParallelismSpec,
     ReferenceQualityResult,
     VerificationGates,
@@ -28,6 +29,7 @@ from .verify import (
     run_calibration_eval,
     run_cross_endpoint_parity,
     run_exactness_gate,
+    run_paired_ab_verify,
 )
 from .workloads import PublicCorpusProvider, resolve_workload
 
@@ -60,14 +62,27 @@ def _build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--workloads", default="W1,W2", help="Workloads for exactness check (comma-separated)")
     pv.add_argument("--bundles-per-workload", type=int, default=8)
     pv.add_argument("--stress-bundles", type=int, default=4)
-    pv.add_argument("--tvd-threshold", type=float, default=0.02)
-    pv.add_argument("--mean-tvd-threshold", type=float, default=0.005)
+    pv.add_argument("--tvd-threshold", type=float, default=None, help="Max TVD threshold (default: 0.02 for Gate 1/bf16_opt_in, 1e-5 for fp32_exact/default_parity)")
+    pv.add_argument("--mean-tvd-threshold", type=float, default=None, help="Mean TVD threshold (default: 0.005)")
     pv.add_argument("--calibration-suite", default="builtin-triage-10", help="builtin-triage-10 or hotchpotch/S1MB-english-v1")
     pv.add_argument("--calibration-limit", type=int, default=100)
     pv.add_argument("--calibration-revision", default=None, help="Optional pinned HF calibration dataset revision / commit SHA")
     pv.add_argument("--reference-calibration", type=Path, default=None, help="Optional trusted BF16 verify JSON to compare against")
     pv.add_argument("--reference-url", default=None, help="Optional reference server base URL for cross-endpoint bundled parity check")
     pv.add_argument("--reference-model", default=None, help="Optional model ID on --reference-url (defaults to --model)")
+    pv.add_argument("--compare-url", default=None, help="Optional candidate server base URL for paired A/B verification against --base-url")
+    pv.add_argument(
+        "--compare-mode",
+        choices=("fp32_exact", "bf16_opt_in", "default_parity"),
+        default="fp32_exact",
+        help="Verification mode for --compare-url paired A/B check",
+    )
+    pv.add_argument(
+        "--max-latency-regression-pct",
+        type=float,
+        default=2.0,
+        help="Maximum allowed candidate latency regression %% in default_parity mode",
+    )
     pv.add_argument("--corpus", default="builtin-public-prose")
     pv.add_argument("--corpus-revision", default=None, help="Optional pinned HF corpus dataset revision / commit SHA")
     pv.add_argument("--tokenizer", default=None)
@@ -151,6 +166,7 @@ def _load_verify_json(
     CalibrationResult | None,
     ReferenceQualityResult | None,
     CrossEndpointParityResult | None,
+    PairedABVerifyResult | None,
     dict,
 ]:
     raw = json.loads(path.read_text())
@@ -168,10 +184,15 @@ def _load_verify_json(
         if raw.get("reference_parity") is not None
         else None
     )
+    pab = (
+        PairedABVerifyResult.model_validate(raw["paired_ab"])
+        if raw.get("paired_ab") is not None
+        else None
+    )
     meta = raw.get("metadata")
     if not isinstance(meta, dict):
         raise ValueError(f"--verify-json file '{path}' is missing required provenance 'metadata'")
-    return ex, cal, rq, rp, meta
+    return ex, cal, rq, rp, pab, meta
 
 
 def _validate_verify_provenance(
@@ -241,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
         extra_urls = _parse_str_csv(args.extra_urls) if args.extra_urls else None
         ref_cal, ref_label = _load_reference_cal(args.reference_calibration)
 
+        eff_gate1_tvd = 0.02 if args.tvd_threshold is None else args.tvd_threshold
+        eff_gate1_mean_tvd = 0.005 if args.mean_tvd_threshold is None else args.mean_tvd_threshold
+
         async def _run() -> dict:
             ex = await run_exactness_gate(
                 base_url=args.base_url,
@@ -250,8 +274,8 @@ def main(argv: list[str] | None = None) -> int:
                 workloads=wls,
                 bundles_per_workload=args.bundles_per_workload,
                 stress_bundles=args.stress_bundles,
-                tvd_threshold=args.tvd_threshold,
-                mean_tvd_threshold=args.mean_tvd_threshold,
+                tvd_threshold=eff_gate1_tvd,
+                mean_tvd_threshold=eff_gate1_mean_tvd,
                 seed=args.seed,
                 corpus=corpus,
             )
@@ -289,12 +313,30 @@ def main(argv: list[str] | None = None) -> int:
                     reference_model=args.reference_model,
                     workloads=wls,
                     bundles_per_workload=args.bundles_per_workload,
-                    tvd_threshold=args.tvd_threshold,
-                    mean_tvd_threshold=args.mean_tvd_threshold,
+                    tvd_threshold=eff_gate1_tvd,
+                    mean_tvd_threshold=eff_gate1_mean_tvd,
                     seed=args.seed,
                     corpus=corpus,
                 )
                 out["reference_parity"] = parity.model_dump()
+            if args.compare_url:
+                paired_ab = await run_paired_ab_verify(
+                    baseline_url=args.base_url,
+                    candidate_url=args.compare_url,
+                    adapter=adapter,
+                    model=args.model,
+                    mode=args.compare_mode,
+                    workloads=wls,
+                    bundles_per_workload=args.bundles_per_workload,
+                    tvd_threshold=args.tvd_threshold,
+                    mean_tvd_threshold=args.mean_tvd_threshold,
+                    max_latency_regression_pct=args.max_latency_regression_pct,
+                    seed=args.seed,
+                    corpus=corpus,
+                )
+                out["paired_ab"] = paired_ab.model_dump()
+                out["metadata"]["compare_url"] = args.compare_url
+                out["metadata"]["compare_mode"] = args.compare_mode
             return out
 
         try:
@@ -310,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
             report["exactness"]["passed"]
             and report.get("reference_quality", {}).get("passed", True)
             and report.get("reference_parity", {}).get("passed", True)
+            and report.get("paired_ab", {}).get("passed", True)
         )
         return 0 if ok else 3
 
@@ -349,10 +392,11 @@ def main(argv: list[str] | None = None) -> int:
             CalibrationResult | None,
             ReferenceQualityResult | None,
             CrossEndpointParityResult | None,
+            PairedABVerifyResult | None,
         ] | None = None
         if args.verify_json is not None:
             try:
-                ex_v, cal_v, rq_v, rp_v, meta_v = _load_verify_json(args.verify_json)
+                ex_v, cal_v, rq_v, rp_v, pab_v, meta_v = _load_verify_json(args.verify_json)
                 _validate_verify_provenance(
                     args.verify_json,
                     meta_v,
@@ -376,13 +420,14 @@ def main(argv: list[str] | None = None) -> int:
                         calibration=cal_v,
                         reference_quality=rq_v,
                         reference_parity=rp_v,
+                        paired_ab=pab_v,
                     )
                     if not pre_gates.is_certified:
                         raise ValueError(
                             f"--verify-json '{args.verify_json}' does not satisfy --require-certified "
-                            "(requires passed exactness/reference gates and full S1MB calibration with n>=100)"
+                            "(requires passed exactness/reference/paired-AB gates and full S1MB calibration with n>=100)"
                         )
-                preloaded_verify = (ex_v, cal_v, rq_v, rp_v)
+                preloaded_verify = (ex_v, cal_v, rq_v, rp_v, pab_v)
             except (OSError, ValueError) as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
@@ -401,11 +446,13 @@ def main(argv: list[str] | None = None) -> int:
             cal_res = None
             rq_res = None
             rp_res = None
+            pab_res = None
             if preloaded_verify is not None:
-                ex_res, cal_res, rq_res, rp_res = preloaded_verify
+                ex_res, cal_res, rq_res, rp_res, pab_res = preloaded_verify
                 print(
                     f"[Loaded --verify-json {args.verify_json}] "
                     f"exactness_pass={ex_res.passed if ex_res else None} "
+                    f"paired_ab_pass={pab_res.passed if pab_res else None} "
                     f"cal_suite={cal_res.suite if cal_res else None} (n={cal_res.num_cases if cal_res else 0})",
                     flush=True,
                 )
@@ -483,6 +530,7 @@ def main(argv: list[str] | None = None) -> int:
                 calibration=cal_res,
                 reference_quality=rq_res,
                 reference_parity=rp_res,
+                paired_ab=pab_res,
                 out_dir=args.out_dir,
                 export_raw_latencies=args.export_raw_latencies,
             )

@@ -130,7 +130,14 @@ class ParallelismSpec(BaseModel):
 class WorkloadSpec(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    id: Literal["W1-inline-triage", "W2-policy-audit", "W3-long-doc-eval"] = Field(...)
+    id: Literal[
+        "W1-inline-triage",
+        "W2-policy-audit",
+        "W3-long-doc-eval",
+        "W4-shared-rubric-burst",
+        "W5-agent-loop-edits",
+        "W6-multimodal-gui-agent",
+    ] = Field(...)
     context_tokens: int = Field(..., gt=0)
     questions_per_bundle: int = Field(..., gt=0)
     concurrency: int = Field(..., ge=1)
@@ -265,6 +272,30 @@ class CrossEndpointParityResult(BaseModel):
     passed: bool
 
 
+class PairedABVerifyResult(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    mode: Literal["fp32_exact", "bf16_opt_in", "default_parity"] = Field(
+        ...,
+        description="Paired A/B verification mode: fp32_exact, bf16_opt_in, or default_parity",
+    )
+    workloads: list[str] = Field(..., min_length=1)
+    num_bundles_checked: int = Field(..., ge=1)
+    num_questions_checked: int = Field(..., ge=0)
+    max_tvd: float = Field(..., ge=0.0)
+    mean_tvd: float = Field(..., ge=0.0)
+    top1_moved_count: int = Field(default=0, ge=0)
+    baseline_mean_ms: float = Field(..., ge=0.0)
+    candidate_mean_ms: float = Field(..., ge=0.0)
+    speedup: float = Field(..., ge=0.0)
+    latency_regression_pct: float = Field(
+        ...,
+        description="Percentage latency regression: ((candidate_mean_ms - baseline_mean_ms) / baseline_mean_ms) * 100",
+    )
+    passed: bool
+    failure_reasons: list[str] = Field(default_factory=list)
+
+
 class VerificationGates(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -273,6 +304,7 @@ class VerificationGates(BaseModel):
     calibration: CalibrationResult | None = None
     reference_quality: ReferenceQualityResult | None = None
     reference_parity: CrossEndpointParityResult | None = None
+    paired_ab: PairedABVerifyResult | None = None
 
     @property
     def all_hard_gates_pass(self) -> bool:
@@ -284,6 +316,8 @@ class VerificationGates(BaseModel):
         if self.reference_quality is not None and not self.reference_quality.passed:
             return False
         if self.reference_parity is not None and not self.reference_parity.passed:
+            return False
+        if self.paired_ab is not None and not self.paired_ab.passed:
             return False
         return True
 

@@ -80,7 +80,10 @@ class SystemOneAdapter(DecisionAdapter):
                 }
             else:
                 raise ValueError(f"Unsupported question type: {q.qtype}")
-        return {"model": model, "state": bundle.context, "questions": questions}
+        payload: dict[str, Any] = {"model": model, "state": bundle.context, "questions": questions}
+        if bundle.media is not None:
+            payload["media"] = bundle.media
+        return payload
 
     def parse_response(self, body: dict[str, Any], bundle: DecisionBundle) -> CanonicalResponse:
         probs_out: dict[str, dict[str, float]] = {}
