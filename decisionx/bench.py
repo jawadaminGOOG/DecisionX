@@ -28,8 +28,11 @@ from .schema import (
     WorkloadSpec,
 )
 from .workloads import (
+    W7_DEFAULT_BURST_SIZE,
     PublicCorpusProvider,
     WorkloadDefinition,
+    _generate_multi_rubric_soak_bundles,
+    expand_workloads,
     generate_workload_bundles,
     resolve_workload,
 )
@@ -39,6 +42,7 @@ _WORKLOAD_GROUP_UNIT: dict[str, int] = {
     "W4-shared-rubric-burst": 8,
     "W5-agent-loop-edits": 12,
     "W6-multimodal-gui-agent": 8,
+    "W7-multi-rubric-soak": W7_DEFAULT_BURST_SIZE,
 }
 
 
@@ -140,22 +144,52 @@ async def _run_closed_loop_point(
     target_min_req = _round_to_group_unit(target_min_req, defn.workload_id, min_requests)
 
     # Pre-generate initial unique batch; spawn disjoint child seeds dynamically if min_duration_sec > 0
+    # (for W7-multi-rubric-soak, advance start_burst on the same point_seed and reuse cached rubrics).
     extra_seq = np.random.SeedSequence(point_seed)
-    bundles = generate_workload_bundles(defn, num_requests=target_min_req, seed=point_seed, corpus=provider)
+    is_w7 = defn.workload_id == "W7-multi-rubric-soak"
+    w7_burst_size = _WORKLOAD_GROUP_UNIT["W7-multi-rubric-soak"]
+    w7_rubric_cache: dict[int, str] = {}
+    if is_w7:
+        init_bursts = max(1, (target_min_req + w7_burst_size - 1) // w7_burst_size)
+        bundles = _generate_multi_rubric_soak_bundles(
+            num_bursts=init_bursts,
+            burst_size=w7_burst_size,
+            start_burst=0,
+            seed=point_seed,
+            corpus=provider,
+            rubric_cache=w7_rubric_cache,
+        )[:target_min_req]
+        next_w7_burst = init_bursts
+    else:
+        bundles = generate_workload_bundles(defn, num_requests=target_min_req, seed=point_seed, corpus=provider)
+        next_w7_burst = 0
     next_idx = 0
 
     def _next_bundle() -> DecisionBundle:
-        nonlocal next_idx, bundles
+        nonlocal next_idx, next_w7_burst, bundles
         if next_idx >= len(bundles):
-            extra_seed = int(extra_seq.spawn(1)[0].generate_state(1, dtype=np.uint32)[0])
             extra_count = _round_to_group_unit(max(concurrency * 4, 16), defn.workload_id, min_requests)
-            extra = generate_workload_bundles(
-                defn,
-                num_requests=extra_count,
-                seed=extra_seed,
-                corpus=provider,
-            )
-            bundles.extend(extra)
+            if is_w7:
+                extra_bursts = max(1, (extra_count + w7_burst_size - 1) // w7_burst_size)
+                extra = _generate_multi_rubric_soak_bundles(
+                    num_bursts=extra_bursts,
+                    burst_size=w7_burst_size,
+                    start_burst=next_w7_burst,
+                    seed=point_seed,
+                    corpus=provider,
+                    rubric_cache=w7_rubric_cache,
+                )
+                next_w7_burst += extra_bursts
+            else:
+                extra_seed = int(extra_seq.spawn(1)[0].generate_state(1, dtype=np.uint32)[0])
+                extra = generate_workload_bundles(
+                    defn,
+                    num_requests=extra_count,
+                    seed=extra_seed,
+                    corpus=provider,
+                )
+            bundles = extra
+            next_idx = 0
         b = bundles[next_idx]
         next_idx += 1
         return b
@@ -301,6 +335,7 @@ async def run_benchmark_sweep(
 ) -> list[DecisionXResult]:
     """Run verified DecisionX closed-loop or open-loop sweeps with disjoint warmup & per-point seeds."""
     endpoints = [adapter.resolve_url(u) for u in base_urls]
+    resolved_workloads = expand_workloads(workloads)
     provider = corpus or PublicCorpusProvider()
     results: list[DecisionXResult] = []
     open_loop = bool(arrival_rates_rps)
@@ -317,8 +352,8 @@ async def run_benchmark_sweep(
     trial_seqs = root_seq.spawn(max(1, trials))
 
     for trial_id, trial_seq in enumerate(trial_seqs, 1):
-        wl_seqs = trial_seq.spawn(len(workloads))
-        for wl_name, wl_seq in zip(workloads, wl_seqs):
+        wl_seqs = trial_seq.spawn(len(resolved_workloads))
+        for wl_name, wl_seq in zip(resolved_workloads, wl_seqs):
             defn = resolve_workload(wl_name)
             # Disjoint SeedSequence streams per operating point (separate warmup and measurement seeds)
             pt_seqs = wl_seq.spawn(len(sweep_points))

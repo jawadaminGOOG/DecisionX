@@ -31,7 +31,7 @@ from .verify import (
     run_exactness_gate,
     run_paired_ab_verify,
 )
-from .workloads import PublicCorpusProvider, resolve_workload
+from .workloads import PublicCorpusProvider, expand_workloads
 
 
 def _parse_int_csv(val: str) -> list[int]:
@@ -59,7 +59,11 @@ def _build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--precision", choices=("bf16", "fp16", "fp8", "fp4", "int8", "int4"), default=None)
     pv.add_argument("--tp", type=int, default=None, help="Optional tensor parallelism provenance metadata")
     pv.add_argument("--dp", type=int, default=None, help="Optional data parallelism provenance metadata")
-    pv.add_argument("--workloads", default="W1,W2", help="Workloads for exactness check (comma-separated)")
+    pv.add_argument(
+        "--workloads",
+        default="W1,W2",
+        help="Workloads or suite presets (core, focused, full-text, full), comma-separated",
+    )
     pv.add_argument("--bundles-per-workload", type=int, default=8)
     pv.add_argument("--stress-bundles", type=int, default=4)
     pv.add_argument("--tvd-threshold", type=float, default=None, help="Max TVD threshold (default: 0.02 for Gate 1/bf16_opt_in, 1e-5 for fp32_exact/default_parity)")
@@ -107,7 +111,11 @@ def _build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--tp", type=int, default=1)
     pb.add_argument("--dp", type=int, default=1)
     pb.add_argument("--ep", type=int, default=1)
-    pb.add_argument("--workloads", default="W1,W2,W3")
+    pb.add_argument(
+        "--workloads",
+        default="W1,W2,W3",
+        help="Workloads or suite presets (core, focused, full-text, full), comma-separated",
+    )
     pb.add_argument("--conc-list", default="1,2,4,8", help="Closed-loop concurrency ladder (ignored if --arrival-rates set)")
     pb.add_argument("--arrival-rates", default=None, help="Open-loop Poisson arrival rates in req/s (e.g., 5,10,20,40)")
     pb.add_argument("--min-requests", type=int, default=32)
@@ -219,8 +227,8 @@ def _validate_verify_provenance(
     if not isinstance(raw_wls, list) or not raw_wls:
         mismatches.append("workloads (missing in metadata)")
     else:
-        verified_wls = {resolve_workload(str(w)).workload_id for w in raw_wls}
-        requested_wls = {resolve_workload(w).workload_id for w in workloads}
+        verified_wls = set(expand_workloads(str(w) for w in raw_wls))
+        requested_wls = set(expand_workloads(workloads))
         missing_wls = sorted(requested_wls - verified_wls)
         if missing_wls:
             mismatches.append(f"workloads missing {missing_wls} (verified {sorted(verified_wls)})")
@@ -252,13 +260,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "verify":
+        try:
+            wls = tuple(expand_workloads(_parse_str_csv(args.workloads)))
+            if not wls:
+                raise ValueError("--workloads must be non-empty")
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         adapter = get_adapter(args.adapter)
         corpus = PublicCorpusProvider(
             corpus_source=args.corpus,
             tokenizer_name=args.tokenizer,
             corpus_revision=args.corpus_revision,
         )
-        wls = tuple(_parse_str_csv(args.workloads))
         extra_urls = _parse_str_csv(args.extra_urls) if args.extra_urls else None
         ref_cal, ref_label = _load_reference_cal(args.reference_calibration)
 
@@ -291,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
                 "metadata": {
                     "model": args.model,
                     "adapter": args.adapter,
-                    "workloads": [resolve_workload(w).workload_id for w in wls],
+                    "workloads": list(wls),
                     "tp": args.tp,
                     "dp": args.dp,
                     "precision": args.precision,
@@ -382,7 +396,13 @@ def main(argv: list[str] | None = None) -> int:
 
         adapter = get_adapter(args.adapter)
         urls = _parse_str_csv(args.base_urls)
-        wls = _parse_str_csv(args.workloads)
+        try:
+            wls = expand_workloads(_parse_str_csv(args.workloads))
+            if not wls:
+                raise ValueError("--workloads must be non-empty")
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         concs = _parse_int_csv(args.conc_list)
         rates = _parse_float_csv(args.arrival_rates) if args.arrival_rates else None
         ref_cal, ref_label = _load_reference_cal(args.reference_calibration)

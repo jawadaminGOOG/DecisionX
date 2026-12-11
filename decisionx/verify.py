@@ -23,6 +23,7 @@ from .schema import (
 )
 from .workloads import (
     PublicCorpusProvider,
+    expand_workloads,
     generate_correlated_key_stress_bundles,
     generate_workload_bundles,
     resolve_hf_dataset_revision,
@@ -109,8 +110,9 @@ async def run_exactness_gate(
     extra_endpoints = [adapter.resolve_url(u) for u in (extra_urls or []) if u and u != base_url]
     provider = corpus or PublicCorpusProvider()
 
+    resolved_wls = expand_workloads(workloads)
     test_bundles: list[DecisionBundle] = []
-    for wl_idx, wl in enumerate(workloads):
+    for wl_idx, wl in enumerate(resolved_wls):
         test_bundles.extend(
             generate_workload_bundles(
                 wl, num_requests=bundles_per_workload, seed=seed + 777 + wl_idx * 1000, corpus=provider
@@ -330,8 +332,9 @@ async def run_cross_endpoint_parity(
     ref_model = reference_model or model
     provider = corpus or PublicCorpusProvider()
 
+    resolved_wls = expand_workloads(workloads)
     test_bundles: list[DecisionBundle] = []
-    for wl_idx, wl in enumerate(workloads):
+    for wl_idx, wl in enumerate(resolved_wls):
         test_bundles.extend(
             generate_workload_bundles(
                 wl, num_requests=bundles_per_workload, seed=seed + 777 + wl_idx * 1000, corpus=provider
@@ -447,7 +450,7 @@ async def run_paired_ab_verify(
     cand_hdrs = candidate_headers if candidate_headers is not None else headers
     provider = corpus or PublicCorpusProvider()
 
-    resolved_wls = [resolve_workload(w).workload_id for w in workloads]
+    resolved_wls = expand_workloads(workloads)
     warmup_bundles: list[DecisionBundle] = []
     test_bundles: list[DecisionBundle] = []
     for wl_idx, wl_id in enumerate(resolved_wls):

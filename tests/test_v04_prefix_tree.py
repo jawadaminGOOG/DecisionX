@@ -1,4 +1,4 @@
-"""Tests for DecisionX v0.4 prefix-tree workloads (W4/W5/W6), media payload support, and paired A/B verification."""
+"""Tests for DecisionX v0.4 prefix-tree workloads (W4/W5/W6/W7), media payload support, and paired A/B verification."""
 from __future__ import annotations
 
 import asyncio
@@ -14,8 +14,8 @@ import pytest
 
 from decisionx.adapters import SGLangDecisionsAdapter, SystemOneAdapter
 from decisionx.adapters.base import CanonicalQuestion, DecisionBundle
-from decisionx.bench import _round_to_group_unit, run_benchmark_sweep
-from decisionx.cli import main as cli_main
+from decisionx.bench import _round_to_group_unit, _run_closed_loop_point, run_benchmark_sweep
+from decisionx.cli import _validate_verify_provenance, main as cli_main
 from decisionx.schema import (
     CalibrationResult,
     EngineSpec,
@@ -26,11 +26,14 @@ from decisionx.schema import (
     ParallelismSpec,
     WorkloadSpec,
 )
-from decisionx.verify import run_exactness_gate, run_paired_ab_verify
+from decisionx.verify import run_cross_endpoint_parity, run_exactness_gate, run_paired_ab_verify
 from decisionx.workloads import (
+    WORKLOAD_SUITES,
     WORKLOADS,
     PublicCorpusProvider,
+    expand_workloads,
     generate_agent_loop_bundles,
+    generate_multi_rubric_soak_bundles,
     generate_multimodal_gui_bundles,
     generate_shared_rubric_burst_bundles,
     generate_workload_bundles,
@@ -943,6 +946,560 @@ def test_bench_verify_json_preserves_failed_paired_ab(tmp_path: Path):
         assert artifact["certification_tier"] == "experimental"
         assert artifact["gates"]["paired_ab"] is not None
         assert artifact["gates"]["paired_ab"]["passed"] is False
+    finally:
+        fut = asyncio.run_coroutine_threadsafe(runner.cleanup(), loop)
+        fut.result(timeout=10)
+        loop.call_soon_threadsafe(loop.stop)
+        th.join(timeout=10)
+        loop.close()
+
+
+# ---------------------------------------------------------------------------
+# W7 multi-rubric cache-pressure soak tests
+# ---------------------------------------------------------------------------
+
+
+def test_w7_definition_aliases_schema_and_rounding():
+    for alias in ("w7", "W7", "multi-rubric-soak", "W7-multi-rubric-soak"):
+        w7 = resolve_workload(alias)
+        assert w7.workload_id == "W7-multi-rubric-soak"
+        assert w7.short_name == "W7"
+        assert len(w7.display_name) <= 54
+        assert w7.context_tokens == 7296
+        assert w7.shared_prefix_tokens == 6912
+        assert (w7.num_questions, w7.noul_count, w7.choice_count, w7.score_count) == (5, 3, 2, 0)
+
+    with pytest.raises(ValueError, match=r"W1\.\.W7"):
+        resolve_workload("W99-nonexistent")
+
+    ws = WorkloadSpec(id="W7-multi-rubric-soak", context_tokens=7296, questions_per_bundle=5, concurrency=8)
+    assert WorkloadSpec.model_validate(ws.model_dump()) == ws
+
+    assert _round_to_group_unit(10, "W7-multi-rubric-soak", min_requests=10) == 16
+    assert _round_to_group_unit(4, "W7-multi-rubric-soak", min_requests=2) == 4
+
+
+def test_w7_round_robin_reuses_rubrics_with_unique_tails_and_start_burst_continuity():
+    assert generate_multi_rubric_soak_bundles(num_rubrics=4, num_bursts=0, burst_size=2) == []
+
+    b1 = generate_multi_rubric_soak_bundles(
+        num_rubrics=4, num_bursts=12, burst_size=4, rubric_tokens=256, doc_tokens=64, seed=77
+    )
+    b2 = generate_multi_rubric_soak_bundles(
+        num_rubrics=4, num_bursts=12, burst_size=4, rubric_tokens=256, doc_tokens=64, seed=77
+    )
+    assert len(b1) == 48
+    assert [(b.bundle_id, b.context, b.metadata) for b in b1] == [
+        (b.bundle_id, b.context, b.metadata) for b in b2
+    ]
+
+    # Exact rubric reuse across all 3 passes, distinct rubrics diverging near position 0, unique tails everywhere.
+    rubric_texts: dict[int, str] = {}
+    all_tails: set[str] = set()
+    for b in b1:
+        r_idx = b.metadata["rubric_idx"]
+        burst_idx = b.metadata["burst_idx"]
+        plen = b.metadata["rubric_prefix_chars"]
+        prefix = b.context[:plen]
+        tail = b.context[plen:]
+        assert r_idx == burst_idx % 4
+        assert b.metadata["rubric_id"] == f"w7_r{r_idx:02d}"
+        assert b.metadata["pass_idx"] == burst_idx // 4
+        assert b.metadata["schedule"] == "round_robin"
+        assert b.metadata["is_first_rubric_seen"] is (burst_idx < 4)
+        assert b.media is None
+        assert len(b.questions) == 5
+        if r_idx in rubric_texts:
+            assert prefix == rubric_texts[r_idx]
+        else:
+            rubric_texts[r_idx] = prefix
+        all_tails.add(tail)
+
+    assert len(rubric_texts) == 4
+    assert len(set(rubric_texts.values())) == 4
+    # Distinct rubrics diverge within the first 64 characters (zero cross-rubric page sharing)
+    assert len({txt[:64] for txt in rubric_texts.values()}) == 4
+    assert len(all_tails) == 48
+
+    # start_burst=2 covers BOTH True (bursts 2..3) and False (bursts 4..11) is_first_rubric_seen values
+    sliced = generate_multi_rubric_soak_bundles(
+        num_rubrics=4, num_bursts=10, burst_size=4, start_burst=2, rubric_tokens=256, doc_tokens=64, seed=77
+    )
+    expected = b1[2 * 4 :]
+    assert [(b.bundle_id, b.context, b.metadata) for b in sliced] == [
+        (b.bundle_id, b.context, b.metadata) for b in expected
+    ]
+    assert {b.metadata["is_first_rubric_seen"] for b in sliced} == {True, False}
+
+    # Lazy rubric construction, multi-pass cache reuse, and generate_workload_bundles("W7", ...) delegation
+    rubric_calls: list[int] = []
+    provider = PublicCorpusProvider()
+    orig_build = provider.build_context
+
+    def _counting_build(target_tokens: int, seed: int, request_idx: int) -> str:
+        if target_tokens in (6912, 256):
+            rubric_calls.append(request_idx)
+        return orig_build(target_tokens, seed=seed, request_idx=request_idx)
+
+    provider.build_context = _counting_build  # type: ignore[method-assign]
+    via_gen = generate_workload_bundles("W7", num_requests=4, seed=123, corpus=provider)
+    assert len(via_gen) == 4
+    assert rubric_calls == [0]  # only the 1 rubric actually visited was built
+    direct = generate_multi_rubric_soak_bundles(num_rubrics=16, num_bursts=1, burst_size=8, seed=123)[:4]
+    assert [(b.bundle_id, b.context, b.metadata) for b in via_gen] == [
+        (b.bundle_id, b.context, b.metadata) for b in direct
+    ]
+
+    rubric_calls.clear()
+    generate_multi_rubric_soak_bundles(
+        num_rubrics=2, num_bursts=4, burst_size=2, rubric_tokens=256, doc_tokens=64, seed=123, corpus=provider
+    )
+    assert rubric_calls == [0, 1]  # pass 1 reuses cached rubrics instead of rebuilding
+
+
+def test_w7_zipf_schedule_skew_and_start_burst_continuity():
+    full = generate_multi_rubric_soak_bundles(
+        num_rubrics=12,
+        num_bursts=40,
+        burst_size=2,
+        schedule="zipf",
+        zipf_alpha=1.0,
+        rubric_tokens=128,
+        doc_tokens=64,
+        seed=42,
+    )
+    assert len(full) == 80
+    burst_rubrics = [full[i * 2].metadata["rubric_idx"] for i in range(40)]
+    top3 = sum(1 for r in burst_rubrics if r < 3)
+    bottom3 = sum(1 for r in burst_rubrics if r >= 9)
+    assert top3 > bottom3
+
+    seen: set[int] = set()
+    for i in range(40):
+        b0, b1 = full[i * 2], full[i * 2 + 1]
+        r = b0.metadata["rubric_idx"]
+        assert b1.metadata["rubric_idx"] == r
+        assert b0.metadata["schedule"] == "zipf"
+        assert b0.metadata["is_first_rubric_seen"] is (r not in seen)
+        assert b1.metadata["is_first_rubric_seen"] is (r not in seen)
+        seen.add(r)
+
+    # start_burst preserves exact Zipf draw order and is_first_rubric_seen history
+    tail = generate_multi_rubric_soak_bundles(
+        num_rubrics=12,
+        num_bursts=25,
+        burst_size=2,
+        schedule="zipf",
+        zipf_alpha=1.0,
+        start_burst=15,
+        rubric_tokens=128,
+        doc_tokens=64,
+        seed=42,
+    )
+    assert [(b.bundle_id, b.context, b.metadata) for b in tail] == [
+        (b.bundle_id, b.context, b.metadata) for b in full[15 * 2 :]
+    ]
+
+    # Large finite zipf_alpha underflows tail weights cleanly to 0.0 instead of raising OverflowError
+    extreme = generate_multi_rubric_soak_bundles(
+        num_rubrics=16,
+        num_bursts=4,
+        burst_size=1,
+        schedule="zipf",
+        zipf_alpha=300.0,
+        rubric_tokens=64,
+        doc_tokens=32,
+        seed=42,
+    )
+    assert [b.metadata["rubric_idx"] for b in extreme] == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "pattern"),
+    [
+        ({"num_rubrics": 0}, "num_rubrics must be >= 1"),
+        ({"num_bursts": -1}, "num_bursts must be >= 0"),
+        ({"burst_size": 0}, "burst_size must be >= 1"),
+        ({"start_burst": -1}, "start_burst must be >= 0"),
+        ({"schedule": "uniform"}, "Unsupported schedule"),
+        ({"zipf_alpha": 0.0}, "zipf_alpha must be finite and > 0"),
+        ({"zipf_alpha": -0.5}, "zipf_alpha must be finite and > 0"),
+        ({"zipf_alpha": float("nan")}, "zipf_alpha must be finite and > 0"),
+        ({"zipf_alpha": float("inf")}, "zipf_alpha must be finite and > 0"),
+        ({"rubric_tokens": 0}, "rubric_tokens must be >= 1"),
+        ({"doc_tokens": 0}, "doc_tokens must be >= 1"),
+    ],
+)
+def test_w7_validation_rejects_invalid_arguments(kwargs, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        generate_multi_rubric_soak_bundles(
+            **{"num_rubrics": 2, "num_bursts": 1, "burst_size": 1, "rubric_tokens": 64, "doc_tokens": 32, **kwargs}
+        )
+
+
+async def test_w7_exactness_paired_ab_bench_sweep_and_duration_refill_continuity(tmp_path: Path, monkeypatch):
+    import inspect
+
+    from decisionx import bench as bench_mod
+
+    # Default run_paired_ab_verify workloads tuple remains W1-W6 (zero-touch default)
+    default_wls = inspect.signature(run_paired_ab_verify).parameters["workloads"].default
+    assert "W7-multi-rubric-soak" not in default_wls
+
+    adapter = SystemOneAdapter()
+    payloads: list[dict] = []
+    runner, url = await _start_ab_mock_server(prob_bias=0.0, delay_sec=0.0, received_payloads=payloads)
+
+    def _install_fake_clock(target_count: int) -> None:
+        ticks = 0
+
+        def _clock() -> float:
+            nonlocal ticks
+            ticks += 1
+            base = 10.0 if len(payloads) >= target_count else 0.0
+            return base + ticks * 1e-4
+
+        monkeypatch.setattr(bench_mod.time, "perf_counter", _clock)
+
+    try:
+        ex = await run_exactness_gate(
+            url,
+            adapter,
+            model="mock-llm",
+            workloads=("W7",),
+            bundles_per_workload=2,
+            stress_bundles=0,
+            measure_cold_forking=False,
+        )
+        assert ex.passed is True
+        assert ex.max_tvd == 0.0
+
+        pab = await run_paired_ab_verify(
+            baseline_url=url,
+            candidate_url=url,
+            adapter=adapter,
+            model="mock-llm",
+            mode="fp32_exact",
+            workloads=("W7",),
+            bundles_per_workload=2,
+        )
+        assert pab.passed is True
+        assert pab.max_tvd == 0.0
+
+        results = await run_benchmark_sweep(
+            base_urls=[url],
+            adapter=adapter,
+            hardware=HardwareSpec(accelerator="nvidia-b200", physical_chips=1.0),
+            engine=EngineSpec(name="flide", version="0.4.0", adapter="systemone"),
+            model=ModelSpec(id="mock-llm", precision="bf16"),
+            parallelism=ParallelismSpec(tp=1, dp=1),
+            workloads=["W7"],
+            conc_list=[2],
+            min_requests=4,
+            warmup_requests=1,
+            exactness_gate=ex,
+            out_dir=tmp_path / "w7_bench",
+        )
+        assert len(results) == 1
+        assert results[0].workload.id == "W7-multi-rubric-soak"
+        assert results[0].gates.all_hard_gates_pass is True
+
+        # Deterministic closed-loop refill across full 16-rubric wrap-around (129 requests = 17 bursts, 8 refills):
+        # verifies next_w7_burst increment, bundle replacement, exact point_seed stream, and rubric_cache reuse.
+        payloads.clear()
+        defn = resolve_workload("W7")
+        provider = PublicCorpusProvider()
+        orig_build = provider.build_context
+        rubric_builds: list[int] = []
+
+        def _spy_build(target_tokens: int, seed: int, request_idx: int) -> str:
+            if target_tokens == 6912:
+                rubric_builds.append(request_idx)
+            return orig_build(target_tokens, seed=seed, request_idx=request_idx)
+
+        provider.build_context = _spy_build  # type: ignore[method-assign]
+        point_seed = 31415
+        _install_fake_clock(129)
+        metrics, _ = await _run_closed_loop_point(
+            endpoints=[adapter.resolve_url(url)],
+            adapter=adapter,
+            model="mock-llm",
+            defn=defn,
+            provider=provider,
+            point_seed=point_seed,
+            warmup_bundles=[],
+            concurrency=1,
+            min_requests=8,
+            min_duration_sec=1.0,
+            chips=1.0,
+        )
+        assert metrics.failed_requests == 0
+        assert len(payloads) == 129
+        assert rubric_builds == list(range(16))  # burst 16 reuses cached rubric 0 without rebuilding
+        expected = generate_multi_rubric_soak_bundles(
+            num_rubrics=16, num_bursts=17, burst_size=8, seed=point_seed, corpus=PublicCorpusProvider()
+        )
+        assert [p["state"] for p in payloads] == [b.context for b in expected[:129]]
+
+        # Partial initial burst + odd concurrency (min_requests=2, concurrency=5 -> target_min_req=20, extra_count=20):
+        # refills advance cleanly to burst 3 and keep full 8-sibling bursts (bursts 3, 4, 5 = 24 bundles, no half-bursts).
+        payloads.clear()
+        _install_fake_clock(44)
+        metrics_odd, _ = await _run_closed_loop_point(
+            endpoints=[adapter.resolve_url(url)],
+            adapter=adapter,
+            model="mock-llm",
+            defn=defn,
+            provider=PublicCorpusProvider(),
+            point_seed=point_seed,
+            warmup_bundles=[],
+            concurrency=5,
+            min_requests=2,
+            min_duration_sec=1.0,
+            chips=1.0,
+        )
+        assert metrics_odd.failed_requests == 0
+        sent_states = [p["state"] for p in payloads]
+        assert len(set(sent_states)) == len(sent_states)
+        expected_refill_bursts = {b.context for b in expected[3 * 8 : 6 * 8]}
+        assert expected_refill_bursts.issubset(set(sent_states))
+    finally:
+        await runner.cleanup()
+
+
+def test_workload_suites_expand_dedup_and_validation():
+    assert set(WORKLOAD_SUITES.keys()) == {"core", "focused", "full-text", "full"}
+    assert expand_workloads([]) == []
+    assert expand_workloads(["core"]) == ["W1-inline-triage", "W2-policy-audit", "W3-long-doc-eval"]
+    assert expand_workloads(["focused"]) == ["W1-inline-triage", "W2-policy-audit", "W7-multi-rubric-soak"]
+    assert expand_workloads(["FULL-TEXT"]) == [
+        "W1-inline-triage",
+        "W2-policy-audit",
+        "W3-long-doc-eval",
+        "W4-shared-rubric-burst",
+        "W5-agent-loop-edits",
+        "W7-multi-rubric-soak",
+    ]
+    assert expand_workloads(["Full"]) == list(WORKLOADS.keys())
+    # Composable with aliases and order-preserving deduplication
+    assert expand_workloads(["focused", "w2", "W6", "W7"]) == [
+        "W1-inline-triage",
+        "W2-policy-audit",
+        "W7-multi-rubric-soak",
+        "W6-multimodal-gui-agent",
+    ]
+
+    with pytest.raises(TypeError, match="not a bare str"):
+        expand_workloads("focused")
+    with pytest.raises(ValueError, match="non-empty"):
+        expand_workloads(["   "])
+    with pytest.raises(ValueError, match="Unknown workload"):
+        expand_workloads(["focused", "nonexistent-suite"])
+
+
+async def test_workload_suites_wired_in_verify_bench_and_cli(tmp_path: Path):
+    adapter = SystemOneAdapter()
+    runner, url = await _start_ab_mock_server(prob_bias=0.0, delay_sec=0.0)
+    try:
+        ex = await run_exactness_gate(
+            url,
+            adapter,
+            model="mock-llm",
+            workloads=("focused",),
+            bundles_per_workload=1,
+            stress_bundles=0,
+            measure_cold_forking=False,
+        )
+        assert ex.passed is True
+        assert ex.num_bundles_checked == 3
+
+        parity = await run_cross_endpoint_parity(
+            base_url=url,
+            reference_url=url,
+            adapter=adapter,
+            model="mock-llm",
+            workloads=("focused",),
+            bundles_per_workload=1,
+        )
+        assert parity.passed is True
+        assert parity.num_bundles_checked == 3
+
+        pab = await run_paired_ab_verify(
+            baseline_url=url,
+            candidate_url=url,
+            adapter=adapter,
+            model="mock-llm",
+            mode="fp32_exact",
+            workloads=("focused",),
+            bundles_per_workload=1,
+        )
+        assert pab.passed is True
+        assert pab.workloads == ["W1-inline-triage", "W2-policy-audit", "W7-multi-rubric-soak"]
+
+        results = await run_benchmark_sweep(
+            base_urls=[url],
+            adapter=adapter,
+            hardware=HardwareSpec(accelerator="nvidia-b200", physical_chips=1.0),
+            engine=EngineSpec(name="flide", version="0.4.0", adapter="systemone"),
+            model=ModelSpec(id="mock-llm", precision="bf16"),
+            parallelism=ParallelismSpec(tp=1, dp=1),
+            workloads=["focused", "W2"],
+            conc_list=[1],
+            min_requests=1,
+            warmup_requests=0,
+            exactness_gate=ex,
+            out_dir=tmp_path / "focused_bench",
+        )
+        assert [r.workload.id for r in results] == [
+            "W1-inline-triage",
+            "W2-policy-audit",
+            "W7-multi-rubric-soak",
+        ]
+
+        # Provenance check: focused is a subset of full (passes), full against focused fails
+        base_meta = {"model": "mock-llm", "adapter": "systemone", "tp": 1, "dp": 1, "precision": "bf16"}
+        _validate_verify_provenance(
+            tmp_path / "verify.json",
+            {**base_meta, "workloads": ["full"]},
+            ex,
+            model="mock-llm",
+            adapter="systemone",
+            workloads=["focused"],
+            num_urls=1,
+            tp=1,
+            dp=1,
+            precision="bf16",
+        )
+        with pytest.raises(ValueError, match="workloads missing"):
+            _validate_verify_provenance(
+                tmp_path / "verify.json",
+                {**base_meta, "workloads": ["focused"]},
+                ex,
+                model="mock-llm",
+                adapter="systemone",
+                workloads=["full"],
+                num_urls=1,
+                tp=1,
+                dp=1,
+                precision="bf16",
+            )
+    finally:
+        await runner.cleanup()
+
+    # CLI fail-fast on invalid or empty --workloads in both verify and bench
+    for bad in ("", "bad-suite"):
+        assert cli_main(["verify", "--base-url", "http://127.0.0.1:1", "--model", "m", "--workloads", bad]) == 2
+        assert (
+            cli_main(
+                [
+                    "bench",
+                    "--base-urls",
+                    "http://127.0.0.1:1",
+                    "--accelerator",
+                    "nvidia-b200",
+                    "--physical-chips",
+                    "1",
+                    "--engine",
+                    "flide",
+                    "--model",
+                    "m",
+                    "--workloads",
+                    bad,
+                    "--out-dir",
+                    str(tmp_path / "bad_out"),
+                ]
+            )
+            == 2
+        )
+
+
+def test_cli_verify_and_bench_expand_suite_presets(tmp_path: Path):
+    import threading
+
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    state: dict = {}
+
+    def _bg():
+        asyncio.set_event_loop(loop)
+        state["server"] = loop.run_until_complete(_start_ab_mock_server(prob_bias=0.0))
+        ready.set()
+        loop.run_forever()
+
+    th = threading.Thread(target=_bg, daemon=True)
+    th.start()
+    ready.wait(timeout=10)
+    runner, url = state["server"]
+    try:
+        verify_path = tmp_path / "focused_verify.json"
+        rc_v = cli_main(
+            [
+                "verify",
+                "--base-url",
+                url,
+                "--model",
+                "mock-llm",
+                "--precision",
+                "bf16",
+                "--tp",
+                "1",
+                "--dp",
+                "1",
+                "--workloads",
+                "focused",
+                "--bundles-per-workload",
+                "1",
+                "--stress-bundles",
+                "0",
+                "--out",
+                str(verify_path),
+            ]
+        )
+        assert rc_v == 0
+        rep = json.loads(verify_path.read_text())
+        assert rep["metadata"]["workloads"] == ["W1-inline-triage", "W2-policy-audit", "W7-multi-rubric-soak"]
+
+        out_dir = tmp_path / "focused_cli_bench"
+        rc_b = cli_main(
+            [
+                "bench",
+                "--base-urls",
+                url,
+                "--accelerator",
+                "nvidia-b200",
+                "--physical-chips",
+                "1",
+                "--engine",
+                "flide",
+                "--model",
+                "mock-llm",
+                "--precision",
+                "bf16",
+                "--tp",
+                "1",
+                "--dp",
+                "1",
+                "--workloads",
+                "focused",
+                "--conc-list",
+                "1",
+                "--min-requests",
+                "1",
+                "--warmup-requests",
+                "0",
+                "--verify-json",
+                str(verify_path),
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+        assert rc_b == 0
+        artifacts = [json.loads(p.read_text()) for p in sorted(out_dir.glob("*.json"))]
+        assert {a["workload"]["id"] for a in artifacts} == {
+            "W1-inline-triage",
+            "W2-policy-audit",
+            "W7-multi-rubric-soak",
+        }
     finally:
         fut = asyncio.run_coroutine_threadsafe(runner.cleanup(), loop)
         fut.result(timeout=10)
