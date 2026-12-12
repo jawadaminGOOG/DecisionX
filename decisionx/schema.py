@@ -137,6 +137,7 @@ class WorkloadSpec(BaseModel):
         "W4-shared-rubric-burst",
         "W5-agent-loop-edits",
         "W6-multimodal-gui-agent",
+        "W7-multi-rubric-soak",
     ] = Field(...)
     context_tokens: int = Field(..., gt=0)
     questions_per_bundle: int = Field(..., gt=0)

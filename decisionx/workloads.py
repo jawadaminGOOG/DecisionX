@@ -1,13 +1,14 @@
-"""Canonical DecisionX workload shapes (W1-W6) and deterministic public-corpus payload builders."""
+"""Canonical DecisionX workload shapes (W1-W7) and deterministic public-corpus payload builders."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import io
+import math
 import random
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterable, Literal
 
 from .adapters.base import CanonicalQuestion, DecisionBundle
 
@@ -18,6 +19,7 @@ WorkloadId = Literal[
     "W4-shared-rubric-burst",
     "W5-agent-loop-edits",
     "W6-multimodal-gui-agent",
+    "W7-multi-rubric-soak",
 ]
 
 
@@ -96,6 +98,17 @@ WORKLOADS: dict[str, WorkloadDefinition] = {
         choice_count=2,
         score_count=0,
     ),
+    "W7-multi-rubric-soak": WorkloadDefinition(
+        workload_id="W7-multi-rubric-soak",
+        short_name="W7",
+        display_name="Multi-Rubric Soak (16×6.75k + 384 · 5 Decisions)",
+        context_tokens=7296,
+        num_questions=5,
+        noul_count=3,
+        choice_count=2,
+        score_count=0,
+        shared_prefix_tokens=6912,
+    ),
 }
 
 WORKLOAD_ALIASES: dict[str, str] = {
@@ -120,14 +133,59 @@ WORKLOAD_ALIASES: dict[str, str] = {
     "w6": "W6-multimodal-gui-agent",
     "W6": "W6-multimodal-gui-agent",
     "multimodal-gui-agent": "W6-multimodal-gui-agent",
+    "w7": "W7-multi-rubric-soak",
+    "W7": "W7-multi-rubric-soak",
+    "multi-rubric-soak": "W7-multi-rubric-soak",
+}
+
+
+WORKLOAD_SUITES: dict[str, tuple[WorkloadId, ...]] = {
+    "core": ("W1-inline-triage", "W2-policy-audit", "W3-long-doc-eval"),
+    "focused": ("W1-inline-triage", "W2-policy-audit", "W7-multi-rubric-soak"),
+    "full-text": (
+        "W1-inline-triage",
+        "W2-policy-audit",
+        "W3-long-doc-eval",
+        "W4-shared-rubric-burst",
+        "W5-agent-loop-edits",
+        "W7-multi-rubric-soak",
+    ),
+    "full": (
+        "W1-inline-triage",
+        "W2-policy-audit",
+        "W3-long-doc-eval",
+        "W4-shared-rubric-burst",
+        "W5-agent-loop-edits",
+        "W6-multimodal-gui-agent",
+        "W7-multi-rubric-soak",
+    ),
 }
 
 
 def resolve_workload(name: str) -> WorkloadDefinition:
     key = WORKLOAD_ALIASES.get(name, name)
     if key not in WORKLOADS:
-        raise ValueError(f"Unknown workload '{name}'. Supported: {list(WORKLOADS)} (or W1..W6)")
+        raise ValueError(f"Unknown workload '{name}'. Supported: {list(WORKLOADS)} (or W1..W7)")
     return WORKLOADS[key]
+
+
+def expand_workloads(names: Iterable[str]) -> list[WorkloadId]:
+    """Expand workload suite presets and aliases into deduplicated canonical WorkloadIds in order."""
+    if isinstance(names, str):
+        raise TypeError("expand_workloads expects an iterable of workload names, not a bare str")
+    expanded: list[WorkloadId] = []
+    seen: set[WorkloadId] = set()
+    for raw in names:
+        key = raw.strip()
+        if not key:
+            raise ValueError("Workload name must be non-empty")
+        suite = WORKLOAD_SUITES.get(key.lower())
+        items: tuple[WorkloadId, ...] = suite if suite is not None else (resolve_workload(key).workload_id,)
+        for wid in items:
+            if wid not in seen:
+                seen.add(wid)
+                expanded.append(wid)
+    return expanded
 
 
 # Diverse public-domain-style prose paragraphs covering infrastructure, security, finance,
@@ -918,6 +976,143 @@ def generate_multimodal_gui_bundles(
     return bundles
 
 
+W7_DEFAULT_NUM_RUBRICS = 16
+W7_DEFAULT_BURST_SIZE = 8
+
+
+def _generate_multi_rubric_soak_bundles(
+    num_rubrics: int = W7_DEFAULT_NUM_RUBRICS,
+    num_bursts: int = 48,
+    burst_size: int = W7_DEFAULT_BURST_SIZE,
+    schedule: Literal["round_robin", "zipf"] = "round_robin",
+    zipf_alpha: float = 0.8,
+    start_burst: int = 0,
+    rubric_tokens: int = 6912,
+    doc_tokens: int = 384,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+    rubric_cache: dict[int, str] | None = None,
+) -> list[DecisionBundle]:
+    """Internal W7 generator supporting a caller-owned `rubric_cache` across duration-gated refills."""
+    if num_rubrics < 1:
+        raise ValueError("num_rubrics must be >= 1")
+    if num_bursts < 0:
+        raise ValueError("num_bursts must be >= 0")
+    if burst_size < 1:
+        raise ValueError("burst_size must be >= 1")
+    if start_burst < 0:
+        raise ValueError("start_burst must be >= 0")
+    if schedule not in ("round_robin", "zipf"):
+        raise ValueError(f"Unsupported schedule '{schedule}'. Supported: round_robin, zipf")
+    if not math.isfinite(zipf_alpha) or zipf_alpha <= 0.0:
+        raise ValueError("zipf_alpha must be finite and > 0")
+    if rubric_tokens < 1:
+        raise ValueError("rubric_tokens must be >= 1")
+    if doc_tokens < 1:
+        raise ValueError("doc_tokens must be >= 1")
+    if num_bursts == 0:
+        return []
+
+    defn = WORKLOADS["W7-multi-rubric-soak"]
+    provider = corpus or PublicCorpusProvider()
+    questions = build_questions(defn)
+    total_bursts = start_burst + num_bursts
+
+    if schedule == "round_robin":
+        sched = [b % num_rubrics for b in range(start_burst, total_bursts)]
+        seen_rubrics: set[int] = set(range(min(start_burst, num_rubrics)))
+    else:
+        rng = random.Random(seed + 500_009)
+        weights = [(i + 1) ** (-zipf_alpha) for i in range(num_rubrics)]
+        full_sched = rng.choices(range(num_rubrics), weights=weights, k=total_bursts)
+        seen_rubrics = set(full_sched[:start_burst])
+        sched = full_sched[start_burst:]
+
+    cache = rubric_cache if rubric_cache is not None else {}
+    bundles: list[DecisionBundle] = []
+
+    for offset, r_idx in enumerate(sched):
+        burst_idx = start_burst + offset
+        is_first = r_idx not in seen_rubrics
+        seen_rubrics.add(r_idx)
+
+        rubric_prefix = cache.get(r_idx)
+        if rubric_prefix is None:
+            rubric_prefix = provider.build_context(
+                rubric_tokens,
+                seed=seed + 510_013,
+                request_idx=r_idx,
+            )
+            cache[r_idx] = rubric_prefix
+
+        group_id = f"w7_b{burst_idx:04d}_r{r_idx:02d}"
+        rubric_id = f"w7_r{r_idx:02d}"
+        pass_idx = burst_idx // num_rubrics
+        for sibling_idx in range(burst_size):
+            doc_tail = provider.build_context(
+                doc_tokens,
+                seed=seed + 600_011 + burst_idx * 1009,
+                request_idx=sibling_idx,
+            )
+            ctx = f"{rubric_prefix}\n\n[Document {group_id}:{sibling_idx:02d}]\n{doc_tail}"
+            bundles.append(
+                DecisionBundle(
+                    bundle_id=f"{group_id}_s{sibling_idx:02d}",
+                    context=ctx,
+                    questions=questions,
+                    metadata={
+                        "workload_id": defn.workload_id,
+                        "context_tokens": rubric_tokens + doc_tokens,
+                        "shared_prefix_tokens": rubric_tokens,
+                        "doc_tokens": doc_tokens,
+                        "group_id": group_id,
+                        "rubric_id": rubric_id,
+                        "rubric_idx": r_idx,
+                        "burst_idx": burst_idx,
+                        "pass_idx": pass_idx,
+                        "sibling_idx": sibling_idx,
+                        "group_size": burst_size,
+                        "num_rubrics": num_rubrics,
+                        "schedule": schedule,
+                        "is_first_rubric_seen": is_first,
+                        "rubric_prefix_chars": len(rubric_prefix),
+                    },
+                )
+            )
+    return bundles
+
+
+def generate_multi_rubric_soak_bundles(
+    num_rubrics: int = W7_DEFAULT_NUM_RUBRICS,
+    num_bursts: int = 48,
+    burst_size: int = W7_DEFAULT_BURST_SIZE,
+    schedule: Literal["round_robin", "zipf"] = "round_robin",
+    zipf_alpha: float = 0.8,
+    start_burst: int = 0,
+    rubric_tokens: int = 6912,
+    doc_tokens: int = 384,
+    seed: int = 42,
+    corpus: PublicCorpusProvider | None = None,
+) -> list[DecisionBundle]:
+    """W7: High-throughput multi-tenant soak rotating across a fixed pool of distinct rubrics.
+
+    Revisits a fixed pool of `num_rubrics` distinct `rubric_tokens` policy rubrics across
+    `num_bursts` bursts of `burst_size` unique documents (`doc_tokens` each).
+    """
+    return _generate_multi_rubric_soak_bundles(
+        num_rubrics=num_rubrics,
+        num_bursts=num_bursts,
+        burst_size=burst_size,
+        schedule=schedule,
+        zipf_alpha=zipf_alpha,
+        start_burst=start_burst,
+        rubric_tokens=rubric_tokens,
+        doc_tokens=doc_tokens,
+        seed=seed,
+        corpus=corpus,
+    )
+
+
 def generate_workload_bundles(
     workload: str | WorkloadDefinition,
     num_requests: int,
@@ -944,6 +1139,16 @@ def generate_workload_bundles(
         num_groups = max(1, (num_requests + per_group - 1) // per_group)
         return generate_multimodal_gui_bundles(
             num_groups=num_groups, seed=seed, corpus=provider
+        )[:num_requests]
+    if defn.workload_id == "W7-multi-rubric-soak":
+        burst_size = W7_DEFAULT_BURST_SIZE
+        num_bursts = max(1, (num_requests + burst_size - 1) // burst_size)
+        return generate_multi_rubric_soak_bundles(
+            num_rubrics=W7_DEFAULT_NUM_RUBRICS,
+            num_bursts=num_bursts,
+            burst_size=burst_size,
+            seed=seed,
+            corpus=provider,
         )[:num_requests]
 
     questions = build_questions(defn)
